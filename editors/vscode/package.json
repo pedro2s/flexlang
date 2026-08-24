@@ -2,7 +2,7 @@
   "name": "vscode-flexlang",
   "displayName": "FlexLang",
   "description": "Suporte oficial de alta performance e inteligência para a linguagem FlexLang no VSCode: Syntax Highlighting, LSP, IntelliSense, Auto-Format, Snippets, CodeLens e Comandos Interativos.",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "publisher": "flexlang",
   "icon": "assets/flexlang-icon.png",
   "engines": {
@@ -218,8 +218,8 @@
   },
   "scripts": {
     "vscode:prepublish": "npm run build",
-    "build": "tsup src/client/extension.ts src/server/server.ts --format cjs --target node18 --out-dir dist --external vscode",
-    "watch": "tsup src/client/extension.ts src/server/server.ts --format cjs --target node18 --out-dir dist --external vscode --watch",
+    "build": "tsup",
+    "watch": "tsup --watch",
     "test": "npx tsx tests/syntax.test.ts"
   },
   "devDependencies": {
