@@ -103,6 +103,10 @@ export function activate(context: vscode.ExtensionContext): void {
       runFlexCommand("test --native", uri);
     }),
 
+    vscode.commands.registerCommand("flexlang.formatDocument", async () => {
+      await vscode.commands.executeCommand("editor.action.formatDocument");
+    }),
+
     vscode.commands.registerCommand("flexlang.restartServer", async () => {
       if (client) {
         await client.stop();

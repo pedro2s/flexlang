@@ -2,8 +2,9 @@
   "name": "vscode-flexlang",
   "displayName": "FlexLang",
   "description": "Suporte oficial de alta performance e inteligência para a linguagem FlexLang no VSCode: Syntax Highlighting, LSP, IntelliSense, Auto-Format, Snippets, CodeLens e Comandos Interativos.",
-  "version": "0.4.0",
+  "version": "0.4.2",
   "publisher": "flexlang",
+  "icon": "assets/flexlang-icon.png",
   "engines": {
     "vscode": "^1.85.0"
   },
@@ -36,7 +37,17 @@
   },
   "main": "./dist/client/extension.js",
   "activationEvents": [
-    "onLanguage:flexlang"
+    "onLanguage:flexlang",
+    "onCommand:flexlang.runFile",
+    "onCommand:flexlang.runWatch",
+    "onCommand:flexlang.buildFile",
+    "onCommand:flexlang.checkFile",
+    "onCommand:flexlang.runTests",
+    "onCommand:flexlang.runNativeTests",
+    "onCommand:flexlang.runTestFile",
+    "onCommand:flexlang.runNativeTestFile",
+    "onCommand:flexlang.formatDocument",
+    "onCommand:flexlang.restartServer"
   ],
   "contributes": {
     "languages": [
@@ -69,48 +80,60 @@
     "commands": [
       {
         "command": "flexlang.runFile",
-        "title": "FlexLang: Executar Arquivo Atual (Interpreted)",
+        "title": "Executar Arquivo Atual (Interpreted)",
         "category": "FlexLang",
         "icon": "$(play)"
       },
       {
         "command": "flexlang.runWatch",
-        "title": "FlexLang: Executar em Modo Watch (--watch)",
+        "title": "Executar em Modo Watch (--watch)",
         "category": "FlexLang",
         "icon": "$(zap)"
       },
       {
         "command": "flexlang.buildFile",
-        "title": "FlexLang: Compilar para Binário Nativo (Go)",
+        "title": "Compilar para Binário Nativo (Go)",
         "category": "FlexLang",
         "icon": "$(package)"
       },
       {
         "command": "flexlang.checkFile",
-        "title": "FlexLang: Verificar Diagnósticos de Tipo (flex check)",
+        "title": "Verificar Diagnósticos de Tipo (flex check)",
         "category": "FlexLang",
         "icon": "$(shield)"
       },
       {
         "command": "flexlang.runTests",
-        "title": "FlexLang: Executar Todos os Testes (flex test)",
+        "title": "Executar Todos os Testes (flex test)",
         "category": "FlexLang",
         "icon": "$(beaker)"
       },
       {
         "command": "flexlang.runNativeTests",
-        "title": "FlexLang: Executar Testes em Modo Nativo (flex test --native)",
+        "title": "Executar Testes em Modo Nativo (flex test --native)",
+        "category": "FlexLang",
+        "icon": "$(rocket)"
+      },
+      {
+        "command": "flexlang.runTestFile",
+        "title": "Executar Testes do Arquivo Atual",
+        "category": "FlexLang",
+        "icon": "$(beaker)"
+      },
+      {
+        "command": "flexlang.runNativeTestFile",
+        "title": "Executar Testes Nativos do Arquivo Atual",
         "category": "FlexLang",
         "icon": "$(rocket)"
       },
       {
         "command": "flexlang.formatDocument",
-        "title": "FlexLang: Formatar Documento",
+        "title": "Formatar Documento",
         "category": "FlexLang"
       },
       {
         "command": "flexlang.restartServer",
-        "title": "FlexLang: Reiniciar Servidor de Linguagem (LSP)",
+        "title": "Reiniciar Servidor de Linguagem (LSP)",
         "category": "FlexLang",
         "icon": "$(refresh)"
       }
@@ -195,8 +218,8 @@
   },
   "scripts": {
     "vscode:prepublish": "npm run build",
-    "build": "tsup src/client/extension.ts src/server/server.ts --format cjs --target node18 --out-dir dist --external vscode",
-    "watch": "tsup src/client/extension.ts src/server/server.ts --format cjs --target node18 --out-dir dist --external vscode --watch",
+    "build": "tsup",
+    "watch": "tsup --watch",
     "test": "npx tsx tests/syntax.test.ts"
   },
   "devDependencies": {

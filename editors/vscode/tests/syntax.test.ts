@@ -21,7 +21,7 @@ const baseDir = path.resolve(__dirname, "..");
 
 const pkgJson = JSON.parse(fs.readFileSync(path.join(baseDir, "package.json"), "utf-8"));
 assert(pkgJson.name === "vscode-flexlang", "package.json carregado e com nome correto");
-assert(pkgJson.version === "0.4.0", "package.json alinhado na versão 0.4.0");
+assert(pkgJson.version.startsWith("0.4."), "package.json alinhado na versão 0.4.x");
 assert(Array.isArray(pkgJson.contributes.languages), "package.json contribui linguagens");
 assert(Array.isArray(pkgJson.contributes.commands), "package.json contribui comandos");
 

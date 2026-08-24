@@ -20,9 +20,11 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-          cache-dependency-path: editors/vscode/package-lock.json
 
-      - name: Install dependencies
+      - name: Install Root Dependencies
+        run: npm ci
+
+      - name: Install VSCode Extension Dependencies
         working-directory: editors/vscode
         run: npm ci
 
