@@ -9,6 +9,7 @@ export enum TokenType {
   Scope = "SCOPE",
   Spawn = "SPAWN",
   Trait = "TRAIT",
+  Dyn = "DYN",
   Import = "IMPORT",
   From = "FROM",
   Print = "PRINT",
@@ -146,7 +147,31 @@ export interface ExpressionStatement {
 export type TypeNode =
   | NamedTypeNode
   | GenericTypeNode
-  | ArrayTypeNode;
+  | ArrayTypeNode
+  | DynTypeNode;
+
+/**
+ * Objeto-trait: `dyn Shape`, `dyn Repository<Account>` (RFC-048 §3.1).
+ * O marcador `dyn` é obrigatório — sem ele `s: Shape` pareceria um tipo
+ * concreto, escondendo do leitor que o despacho é resolvido em runtime.
+ */
+export interface DynTypeNode {
+  kind: "DynTypeNode";
+  traitName: string;
+  typeArguments: TypeNode[];
+  span?: Span;
+}
+
+/**
+ * Parâmetro de tipo declarado por `struct Box<T>`, `func first<T>`, etc. (RFC-047).
+ * `bounds` lista os traits que o argumento concreto precisa implementar
+ * (`<T: Comparable + Serializable>`); vazio = irrestrito.
+ */
+export interface TypeParameter {
+  name: string;
+  bounds: string[];
+  span?: Span;
+}
 
 export interface NamedTypeNode {
   kind: "NamedTypeNode";
@@ -220,6 +245,7 @@ export interface IndexExpr {
 export interface TraitDeclaration {
   kind: "TraitDeclaration";
   name: string;
+  typeParameters?: TypeParameter[];
   methods: {
     name: string;
     parameters: Parameter[];
@@ -239,6 +265,10 @@ export interface ImportDeclaration {
 export interface ImplDeclaration {
   kind: "ImplDeclaration";
   structName: string;
+  typeParameters?: TypeParameter[];
+  /** Argumentos de tipo do alvo: `impl<T> Box<T>` → ["T"]. */
+  targetTypeArgs?: TypeNode[];
+  traitTypeArgs?: TypeNode[];
   traitName?: string; // Opcional: só preenchido se for `impl Trait for Struct`
   methods: FunctionDeclaration[];
   span?: Span;
@@ -247,6 +277,7 @@ export interface ImplDeclaration {
 export interface StructDeclaration {
   kind: "StructDeclaration";
   name: string;
+  typeParameters?: TypeParameter[];
   properties: { name: string; typeAnnotation: TypeNode; span?: Span }[];
   span?: Span;
 }
@@ -282,6 +313,7 @@ export interface AttributeNode {
 export interface FunctionDeclaration {
   kind: "FunctionDeclaration";
   name: string;
+  typeParameters?: TypeParameter[];
   parameters: Parameter[];
   returnType?: TypeNode | undefined;
   body: BlockStmt;
@@ -396,6 +428,7 @@ export interface EnumVariantDecl {
 export interface EnumDeclaration {
   kind: "EnumDeclaration";
   name: string;
+  typeParameters?: TypeParameter[];
   variants: EnumVariantDecl[];
   /**
    * Parâmetros de tipo do enum (ex: ["T", "E"] em `Result<T, E>`).

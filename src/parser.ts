@@ -13,6 +13,7 @@ import {
   type StructDeclaration,
   type ImplDeclaration,
   type TypeNode,
+  type TypeParameter,
   type EnumDeclaration,
   type MatchArm,
   type EnumVariantDecl,
@@ -185,6 +186,7 @@ export class Parser {
   private parseTraitDeclaration(): TraitDeclaration {
     const startToken = this.consume(TokenType.Trait);
     const name = this.consume(TokenType.Identifier).value;
+    const typeParameters = this.parseTypeParameters();
     this.consume(TokenType.LBrace);
 
     const methods = [];
@@ -227,6 +229,7 @@ export class Parser {
     return {
       kind: "TraitDeclaration",
       name,
+      typeParameters,
       methods,
       span: this.spanFrom(startToken, endToken),
     };
@@ -260,13 +263,21 @@ export class Parser {
 
   private parseImplDeclaration(): ImplDeclaration {
     const startToken = this.consume(TokenType.Impl);
+    // `impl<T>` — parâmetros do bloco vêm antes do alvo (RFC-047 §3.1)
+    const typeParameters = this.parseTypeParameters();
+
     let traitName: string | undefined = undefined;
+    let traitTypeArgs: TypeNode[] | undefined = undefined;
     let structName = this.consume(TokenType.Identifier).value;
+    // Argumentos de tipo do alvo: `impl<T> Box<T>` → `<T>`
+    let targetTypeArgs = this.parseTypeArgumentList();
 
     if (this.current().type === TokenType.For) {
       this.consume(TokenType.For);
       traitName = structName;
+      traitTypeArgs = targetTypeArgs;
       structName = this.consume(TokenType.Identifier).value;
+      targetTypeArgs = this.parseTypeArgumentList();
     }
 
     this.consume(TokenType.LBrace);
@@ -282,6 +293,9 @@ export class Parser {
     return {
       kind: "ImplDeclaration",
       structName,
+      typeParameters,
+      targetTypeArgs,
+      traitTypeArgs,
       traitName,
       methods,
       span: this.spanFrom(startToken, endToken),
@@ -291,6 +305,7 @@ export class Parser {
   private parseEnumDeclaration(): EnumDeclaration {
     const startToken = this.consume(TokenType.Enum);
     const name = this.consume(TokenType.Identifier).value;
+    const typeParameters = this.parseTypeParameters();
 
     this.consume(TokenType.LBrace);
     const variants: EnumVariantDecl[] = [];
@@ -328,6 +343,7 @@ export class Parser {
     return {
       kind: "EnumDeclaration",
       name,
+      typeParameters,
       variants,
       span: this.spanFrom(startToken, endToken),
     };
@@ -336,6 +352,7 @@ export class Parser {
   private parseStructDeclaration(): StructDeclaration {
     const startToken = this.consume(TokenType.Struct);
     const name = this.consume(TokenType.Identifier).value;
+    const typeParameters = this.parseTypeParameters();
 
     this.consume(TokenType.LBrace);
     const properties: { name: string; typeAnnotation: TypeNode; span?: Span }[] = [];
@@ -363,6 +380,7 @@ export class Parser {
     return {
       kind: "StructDeclaration",
       name,
+      typeParameters,
       properties,
       span: this.spanFrom(startToken, endToken),
     };
@@ -403,6 +421,7 @@ export class Parser {
   private parseFunctionDeclaration(attributes?: AttributeNode[]): FunctionDeclaration {
     const startToken = this.consume(TokenType.Func);
     const name = this.consume(TokenType.Identifier).value;
+    const typeParameters = this.parseTypeParameters();
 
     this.consume(TokenType.LParen);
     const parameters: Parameter[] = [];
@@ -453,6 +472,7 @@ export class Parser {
     return {
       kind: "FunctionDeclaration",
       name,
+      typeParameters,
       parameters,
       returnType,
       body,
@@ -706,7 +726,64 @@ export class Parser {
   }
 
   // =========== PARSER DE TIPOS ===========
+  /**
+   * Lista de parâmetros de tipo de uma declaração: `<T>`, `<T, U>`, `<T: Comparable>`
+   * (RFC-047 §3.1/§3.2). Devolve [] quando não há `<`.
+   *
+   * Em posição de DECLARAÇÃO o `<` nunca é ambíguo com comparação — só aparece
+   * logo após o nome da struct/enum/func/trait, onde uma expressão não pode estar.
+   */
+  /** Lista de argumentos de tipo em posição de declaração: `Box<T>` → [T]. */
+  private parseTypeArgumentList(): TypeNode[] {
+    if (this.current().type !== TokenType.Lt) return [];
+    this.consume(TokenType.Lt);
+    const args: TypeNode[] = [];
+    while (this.current().type !== TokenType.Gt && this.current().type !== TokenType.EOF) {
+      args.push(this.parseTypeAnnotation());
+      if (this.current().type === TokenType.Comma) this.consume(TokenType.Comma);
+    }
+    this.consume(TokenType.Gt);
+    return args;
+  }
+
+  private parseTypeParameters(): TypeParameter[] {
+    if (this.current().type !== TokenType.Lt) return [];
+    this.consume(TokenType.Lt);
+
+    const params: TypeParameter[] = [];
+    while (this.current().type !== TokenType.Gt && this.current().type !== TokenType.EOF) {
+      const nameToken = this.consume(TokenType.Identifier);
+      const bounds: string[] = [];
+
+      // `<T: Comparable + Serializable>`
+      if (this.current().type === TokenType.Colon) {
+        this.consume(TokenType.Colon);
+        do {
+          bounds.push(this.consume(TokenType.Identifier).value);
+        } while (this.match(TokenType.Plus));
+      }
+
+      params.push({ name: nameToken.value, bounds, span: this.spanFrom(nameToken, nameToken) });
+      if (this.current().type === TokenType.Comma) this.consume(TokenType.Comma);
+    }
+    this.consume(TokenType.Gt);
+    return params;
+  }
+
   private parseTypeAnnotation(): TypeNode {
+    // `dyn Trait` / `dyn Trait<T>` — objeto-trait (RFC-048 §3.1)
+    if (this.current().type === TokenType.Dyn) {
+      const dynToken = this.consume(TokenType.Dyn);
+      const traitToken = this.consume(TokenType.Identifier);
+      const typeArguments = this.parseTypeArgumentList();
+      return {
+        kind: "DynTypeNode",
+        traitName: traitToken.value,
+        typeArguments,
+        span: this.spanFrom(dynToken, traitToken),
+      };
+    }
+
     if (this.current().type === TokenType.LBracket) {
       const startToken = this.consume(TokenType.LBracket);
       const elementType = this.parseTypeAnnotation();

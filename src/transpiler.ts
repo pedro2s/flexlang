@@ -6,8 +6,7 @@ import type {
   EnumDeclaration,
   FunctionDeclaration,
   Parameter,
-  StructDeclaration,
-} from "./ast";
+  StructDeclaration, TypeParameter,} from "./ast";
 import type { FlexType, TypeMap } from "./checker";
 import * as path from "path";
 import { builtinEnums, isBuiltinType, successVariant } from "./stdlib";
@@ -406,20 +405,24 @@ export class GoTranspiler {
         break;
       }
 
-      case "StructDeclaration":
-        this.emitLine(`type ${this.goIdent(stmt.name)} struct {`);
+      case "StructDeclaration": {
+        const structParams = this.typeParamSet(stmt.typeParameters);
+        this.emitLine(
+          `type ${this.goIdent(stmt.name)}${this.goTypeParamClause(stmt.typeParameters)} struct {`,
+        );
         this.indent();
         for (const prop of stmt.properties) {
           // Campo exportado (maiúsculo): sem isso, json.Marshal/Unmarshal do Go
           // ignora silenciosamente o campo (reflection não enxerga não-exportado).
           // A tag preserva o nome original no JSON, igual ao modo interpretado.
           this.emitLine(
-            `${this.goFieldName(prop.name)} ${this.transpileType(prop.typeAnnotation)} \`json:"${prop.name}"\``,
+            `${this.goFieldName(prop.name)} ${this.transpileType(prop.typeAnnotation, structParams)} \`json:"${prop.name}"\``,
           );
         }
         this.dedent();
         this.emitLine(`}`);
         break;
+      }
 
       case "EnumDeclaration":
         this.transpileEnum(stmt);
@@ -428,7 +431,10 @@ export class GoTranspiler {
       case "FunctionDeclaration":
         if (this.funcDepth === 0) {
           this.emitLine(
-            `func ${this.goIdent(stmt.name)}(${this.transpileParams(stmt.parameters)})${this.suffixType(stmt)} {`,
+            `func ${this.goIdent(stmt.name)}${this.goTypeParamClause(stmt.typeParameters)}(${this.transpileParams(
+              stmt.parameters,
+              this.typeParamSet(stmt.typeParameters),
+            )})${this.suffixType(stmt, this.typeParamSet(stmt.typeParameters))} {`,
           );
           this.indent();
           this.funcDepth++;
@@ -446,11 +452,16 @@ export class GoTranspiler {
 
       case "ImplDeclaration":
         // Em Go, métodos são anexados ao ponteiro da struct: func (self *Struct) Method()
+        const implParams = this.typeParamSet(stmt.typeParameters);
+        const recvSuffix = this.goTypeArgSuffix(stmt.typeParameters);
         for (const method of stmt.methods) {
           this.emitLine(
-            `func (self *${this.goIdent(stmt.structName)}) ${this.goIdent(method.name)}(${this.transpileParams(
-              method.parameters,
-            )})${this.suffixType(method)} {`,
+            // Em Go os parâmetros de tipo do método genérico vivem no RECEPTOR
+            // (`func (self *Box[T]) get() T`) — Go não aceita parâmetro de tipo
+            // próprio em método (RFC-047 §7).
+            `func (self *${this.goIdent(stmt.structName)}${recvSuffix}) ${this.goIdent(
+              method.name,
+            )}(${this.transpileParams(method.parameters, implParams)})${this.suffixType(method, implParams)} {`,
           );
           this.indent();
           this.funcDepth++;
@@ -462,7 +473,9 @@ export class GoTranspiler {
         break;
 
       case "TraitDeclaration":
-        this.emitLine(`type ${this.goIdent(stmt.name)} interface {`);
+        this.emitLine(
+          `type ${this.goIdent(stmt.name)}${this.goTypeParamClause(stmt.typeParameters)} interface {`,
+        );
         this.indent();
         for (const method of stmt.methods) {
           this.emitLine(
@@ -696,8 +709,12 @@ export class GoTranspiler {
         this.emitLine(`func (${typeName}) unwrap() any { panic("Cannot unwrap unit variant") }`);
         this.emitLine(`var ${value} ${enumName} = ${typeName}{}`);
       } else {
-        const fields = payload.map((t, i) => `Field${i} ${this.transpileType(t, typeParams)}`).join("; ");
-        const params = payload.map((t, i) => `f${i} ${this.transpileType(t, typeParams)}`).join(", ");
+        const fields = payload
+          .map((t, i) => `Field${i} ${this.transpileType(t, typeParams, "erase")}`)
+          .join("; ");
+        const params = payload
+          .map((t, i) => `f${i} ${this.transpileType(t, typeParams, "erase")}`)
+          .join(", ");
         const init = payload.map((_, i) => `Field${i}: f${i}`).join(", ");
         this.emitLine(`type ${typeName} struct{ ${fields} }`);
         this.emitLine(`func (${typeName}) ${marker}() {}`);
@@ -751,8 +768,12 @@ export class GoTranspiler {
     const hasBinders = stmt.arms.some((arm) => arm.binders.length > 0);
     const bound = this.nextTmp("m");
 
-    // A exhaustiveness já foi validada pelo checker, então o switch não precisa
-    // de `default` — todas as variantes do enum estão cobertas por construção.
+    // A exhaustiveness já foi validada pelo checker, então o `default` é
+    // inalcançável em termos de semântica. Ele é emitido mesmo assim por uma
+    // razão de codegen: o Go só considera um switch "terminante" se houver
+    // `default`, e sem isso uma função cujo corpo é um match exaustivo com
+    // `return` em cada braço falha a compilar com "missing return" — apesar de
+    // o checker já ter provado que todos os caminhos retornam.
     this.emitLine(hasBinders ? `switch ${bound} := ${subject}.(type) {` : `switch ${subject}.(type) {`);
 
     for (const arm of stmt.arms) {
@@ -774,6 +795,12 @@ export class GoTranspiler {
       this.transpileStmts(arm.body.body);
       this.dedent();
     }
+
+    // `default` inalcançável, emitido por exigência do codegen (ver comentário acima).
+    this.emitLine(`default:`);
+    this.indent();
+    this.emitLine(`panic("unreachable: exhaustive match")`);
+    this.dedent();
 
     this.emitLine(`}`);
   }
@@ -846,7 +873,15 @@ export class GoTranspiler {
         const props = expr.properties
           .map((p) => `${isUserStruct ? this.goFieldName(p.name) : this.goIdent(p.name)}: ${this.transpileExpr(p.value)}`)
           .join(", ");
-        return `&${this.goIdent(expr.structName)}{${props}}`;
+
+        // Go exige instanciar o tipo genérico na construção: `&Box[int]{...}`.
+        // Os argumentos vêm do tipo que o checker já resolveu (RFC-047 §6).
+        const resolved = this.types.get(expr);
+        const targs =
+          resolved?.kind === "Struct" && resolved.genericArgs.length > 0
+            ? `[${resolved.genericArgs.map((a) => this.goType(a)).join(", ")}]`
+            : "";
+        return `&${this.goIdent(expr.structName)}${targs}{${props}}`;
       }
 
       case "StringInterpolationExpr":
@@ -1143,6 +1178,23 @@ export class GoTranspiler {
       }
 
       const args = expr.args.map((a) => this.transpileExpr(a)).join(", ");
+      // `unwrap()`/`expect()` são declarados na interface do enum como
+      // `unwrap() any` — uma interface Go não pode ter retorno por variante.
+      // Sem a asserção, o valor chega como `any` e não compila ao ser passado
+      // adiante para um parâmetro tipado. O tipo concreto vem do checker.
+      if (expr.caller.kind === "MemberExpr") {
+        const prop = expr.caller.property;
+        if (prop === "unwrap" || prop === "expect") {
+          const resolved = this.types.get(expr);
+          if (resolved && resolved.kind !== "Any" && resolved.kind !== "Void") {
+            const goT = this.goType(resolved);
+            if (goT && goT !== "any") {
+              return `${this.transpileExpr(expr.caller)}(${args}).(${goT})`;
+            }
+          }
+        }
+      }
+
       return `${this.transpileExpr(expr.caller)}(${args})`;
   }
 
@@ -1276,9 +1328,18 @@ export class GoTranspiler {
    * @param typeParams nomes que são parâmetros de tipo no contexto atual (T, E):
    *                   viram `any`, já que a definição Go é única por enum.
    */
-  private transpileType(typeNode: TypeNode, typeParams?: Set<string>): string {
+  private transpileType(
+    typeNode: TypeNode,
+    typeParams?: Set<string>,
+    mode: "native" | "erase" = "native",
+  ): string {
     if (typeNode.kind === "NamedTypeNode") {
-      if (typeParams?.has(typeNode.name)) return "any";
+      // RFC-047 §6: struct/func/impl usam generics NATIVOS do Go, então `T` é `T`.
+      // Enums continuam com apagamento (`any`): `Result`/`Option` são declarados
+      // uma vez e servem a todas as instanciações, com asserção na extração —
+      // torná-los genéricos em Go exigiria instanciar em cada uso, mudança que
+      // extrapola esta RFC. Limitação registrada no walkthrough.
+      if (typeParams?.has(typeNode.name)) return mode === "erase" ? "any" : typeNode.name;
       switch (typeNode.name) {
         case "Int":
           return "int";
@@ -1308,6 +1369,13 @@ export class GoTranspiler {
           }
           return typeNode.name; // tipo injetado pela stdlib (Request, Response, ...)
       }
+    }
+    if (typeNode.kind === "DynTypeNode") {
+      const targs =
+        typeNode.typeArguments.length > 0
+          ? `[${typeNode.typeArguments.map((t) => this.transpileType(t, typeParams, mode)).join(", ")}]`
+          : "";
+      return `${this.goIdent(typeNode.traitName)}${targs}`;
     }
     if (typeNode.kind === "ArrayTypeNode") {
       return `[]${this.transpileType(typeNode.elementType, typeParams)}`;
@@ -1339,6 +1407,31 @@ export class GoTranspiler {
     return "any";
   }
 
+  /**
+   * Cláusula de parâmetros de tipo do Go: `[T any]`, `[T Comparable, U any]`
+   * (RFC-047 §6). Emitimos generics NATIVOS em vez de `any` + type assertion,
+   * para não enfraquecer no modo de produção a garantia que o checker deu.
+   */
+  private goTypeParamClause(params?: TypeParameter[]): string {
+    if (!params || params.length === 0) return "";
+    const parts = params.map((p) => {
+      const constraint = p.bounds.length > 0 ? p.bounds.map((b) => this.goIdent(b)).join(" | ") : "any";
+      return `${p.name} ${constraint}`;
+    });
+    return `[${parts.join(", ")}]`;
+  }
+
+  /** Lista de argumentos para referenciar o tipo genérico: `[T, U]`. */
+  private goTypeArgSuffix(params?: TypeParameter[]): string {
+    if (!params || params.length === 0) return "";
+    return `[${params.map((p) => p.name).join(", ")}]`;
+  }
+
+  /** Nomes dos parâmetros de tipo em escopo, para `transpileType`. */
+  private typeParamSet(params?: TypeParameter[]): Set<string> {
+    return new Set((params ?? []).map((p) => p.name));
+  }
+
   /** Converte um tipo já resolvido pelo checker no tipo Go correspondente. */
   private goType(type: FlexType): string {
     switch (type.kind) {
@@ -1360,6 +1453,20 @@ export class GoTranspiler {
         return `map[${this.goType(type.keyType)}]${this.goType(type.valueType)}`;
       case "Map":
         return "map[string]any";
+      case "TypeParam":
+        // Dentro de uma função/tipo genérico, o parâmetro sai com o próprio nome:
+        // o Go tem generics nativos, então `T` é `T` (RFC-047 §6).
+        return type.name;
+      case "Dyn": {
+        // Objeto-trait vira a própria interface Go, que já é referência
+        // (RFC-048 §4) — não há `Box<dyn Trait>` a expor. Trait genérico
+        // precisa ser instanciado: `dyn Repository<Account>` → `Repository[Account]`.
+        const targs =
+          type.genericArgs.length > 0
+            ? `[${type.genericArgs.map((a) => this.goType(a)).join(", ")}]`
+            : "";
+        return `${this.goIdent(type.traitName)}${targs}`;
+      }
       case "Enum":
         this.markBuiltinUse(type.name);
         return this.goIdent(type.name);
@@ -1373,9 +1480,9 @@ export class GoTranspiler {
     }
   }
 
-  private transpileParams(parameters: Parameter[]): string {
+  private transpileParams(parameters: Parameter[], typeParams?: Set<string>): string {
     return this.declaredParams(parameters)
-      .map((p) => `${this.goIdent(p.name)} ${this.transpileType(p.typeAnnotation)}`.trimEnd())
+      .map((p) => `${this.goIdent(p.name)} ${this.transpileType(p.typeAnnotation, typeParams)}`.trimEnd())
       .join(", ");
   }
 
@@ -1385,8 +1492,8 @@ export class GoTranspiler {
   }
 
   /** Tipo de retorno já pronto para concatenar depois da lista de parâmetros. */
-  private suffixType(fn: { returnType?: TypeNode | undefined }): string {
-    const type = fn.returnType ? this.transpileType(fn.returnType) : "";
+  private suffixType(fn: { returnType?: TypeNode | undefined }, typeParams?: Set<string>): string {
+    const type = fn.returnType ? this.transpileType(fn.returnType, typeParams) : "";
     return type === "" ? "" : ` ${type}`;
   }
 

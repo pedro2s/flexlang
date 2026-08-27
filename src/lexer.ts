@@ -28,6 +28,7 @@ export class Lexer {
     [TokenType.Spawn, /^spawn\b/],
     [TokenType.Scope, /^scope\b/],
     [TokenType.Trait, /^trait\b/],
+    [TokenType.Dyn, /^dyn\b/],
     [TokenType.Import, /^import\b/],
     [TokenType.From, /^from\b/],
     [TokenType.Print, /^print\b/],

@@ -9,6 +9,7 @@ import type {
   ImplDeclaration,
   ImportDeclaration,
   Span,
+  TypeParameter,
 } from "./ast";
 import { builtinEnums, isBuiltinType, successVariant } from "./stdlib";
 import { registry } from "./modules/registry";
@@ -36,6 +37,18 @@ export type FlexType =
   | { kind: "Struct"; name: string; genericArgs: FlexType[] }
   | { kind: "Enum"; name: string; genericArgs: FlexType[] }
   | { kind: "Map" }
+  /**
+   * Parâmetro de tipo ainda não resolvido, dentro do corpo de uma declaração
+   * genérica (RFC-047 §5). Fora dela, todo TypeParam já foi substituído pelo
+   * argumento concreto.
+   */
+  | { kind: "TypeParam"; name: string; bounds: string[] }
+  /**
+   * Objeto-trait (RFC-048): qualquer valor cujo tipo implemente `traitName`,
+   * com o método resolvido em runtime. Distinto de `TypeParam` com bound, que
+   * é resolvido em compilação e não permite coleção heterogênea.
+   */
+  | { kind: "Dyn"; traitName: string; genericArgs: FlexType[] }
   | { kind: "Void" }
   | { kind: "Any" }; // Usado quando falha a inferência para evitar de dar 'cascade' de erros
 
@@ -89,6 +102,14 @@ export class TypeChecker {
   private loopDepth: number = 0;
   private typeMap: TypeMap = new Map();
   private lambdaReturnStack: (FlexType | undefined)[] = [];
+  /**
+   * Parâmetros de tipo visíveis no ponto atual (RFC-047). Empilhado ao entrar
+   * numa declaração genérica: dentro de `struct Box<T>` / `func first<T>`, o
+   * nome `T` resolve para TypeParam em vez de virar um Struct fantasma.
+   */
+  private typeParamScope: Map<string, string[]>[] = [];
+  /** `Struct` → traits que ela implementa, para validar bounds (RFC-047 §5). */
+  private traitImpls: Map<string, Set<string>> = new Map();
 
   /**
    * Checa o programa e devolve a anotação de tipos de cada expressão.
@@ -171,6 +192,12 @@ export class TypeChecker {
           fileEnums.set(stmt.name, stmt);
         } else if (stmt.kind === "TraitDeclaration") {
           fileTraits.set(stmt.name, stmt);
+        } else if (stmt.kind === "ImplDeclaration" && stmt.traitName) {
+          // Tabela usada para validar bounds de generics (RFC-047 §5) e, adiante,
+          // o dispatch dinâmico da RFC-048.
+          const impls = this.traitImpls.get(stmt.structName) ?? new Set<string>();
+          impls.add(stmt.traitName);
+          this.traitImpls.set(stmt.structName, impls);
         } else if (stmt.kind === "ImportDeclaration") {
           if (!isLocalModule(stmt.moduleName)) {
             const path = modulePath(stmt.moduleName);
@@ -518,6 +545,8 @@ export class TypeChecker {
         // Registra a função local/closure para permitir Type Checking das suas chamadas mais abaixo
         this.functions.set(stmt.name, stmt);
 
+        // Parâmetros de tipo de `func first<T>(...)` valem no corpo (RFC-047).
+        this.pushTypeParams(stmt.typeParameters);
         const funcEnv = new TypeEnvironment(env);
         const retType = stmt.returnType ? this.resolveTypeNode(stmt.returnType) : { kind: "Void" } as FlexType;
         funcEnv.define("__RETURN_TYPE__", retType, false);
@@ -526,6 +555,7 @@ export class TypeChecker {
           funcEnv.define(param.name, this.resolveTypeNode(param.typeAnnotation), !!param.isMut);
         }
         this.checkStmt(stmt.body, funcEnv);
+        this.popTypeParams();
         break;
 
       case "ReturnStmt":
@@ -561,6 +591,9 @@ export class TypeChecker {
         break;
 
       case "ImplDeclaration":
+        // `impl<T> Box<T>` / `impl<T> Trait<T> for Box<T>`: os parâmetros do bloco
+        // ficam em escopo durante toda a checagem dos métodos (RFC-047 §3.1).
+        this.pushTypeParams(stmt.typeParameters);
         if (stmt.traitName) {
           const trait = this.traits.get(stmt.traitName);
           if (!trait) throw new FlexError("E2027", `ReferenceError: Trait '${stmt.traitName}' not found`, stmt.span);
@@ -596,6 +629,7 @@ export class TypeChecker {
           }
           this.checkStmt(m.body, mEnv);
         }
+        this.popTypeParams();
         break;
 
       case "MatchStmt":
@@ -828,12 +862,28 @@ export class TypeChecker {
             elementType: expected?.kind === "Array" ? expected.elementType : { kind: "Any" },
           };
         }
-        const firstType = this.checkExpr(
-          expr.elements[0],
-          env,
-          expected?.kind === "Array" ? expected.elementType : undefined,
-        );
-        // Valida que todos os outros são do mesmo tipo
+        const hint = expected?.kind === "Array" ? expected.elementType : undefined;
+
+        // Com um tipo esperado (`let xs: [dyn Shape] = [...]`), cada elemento é
+        // checado contra ele e o array assume esse tipo. É o que permite coleção
+        // heterogênea de objeto-trait (RFC-048 §3.1) — sem o contexto, o array
+        // assumiria o tipo do primeiro elemento e recusaria os demais.
+        if (hint) {
+          for (const [i, element] of expr.elements.entries()) {
+            const elementType = this.checkExpr(element, env, hint);
+            if (!this.isTypeAssignable(hint, elementType)) {
+              throw new FlexError(
+                "E2021",
+                `Array element ${i + 1} must be ${this.typeToString(hint)}, got ${this.typeToString(elementType)}`,
+                element.span ?? expr.span,
+              );
+            }
+          }
+          return { kind: "Array", elementType: hint };
+        }
+
+        const firstType = this.checkExpr(expr.elements[0], env);
+        // Sem tipo esperado, o array assume o tipo do primeiro elemento.
         for (let i = 1; i < expr.elements.length; i++) {
           const nextType = this.checkExpr(expr.elements[i], env);
           if (!this.isTypeAssignable(firstType, nextType)) {
@@ -854,11 +904,65 @@ export class TypeChecker {
         return arrType.kind === "Array" ? arrType.elementType : { kind: "Any" };
       }
 
-      case "StructExpr":
-        for (const prop of expr.properties) {
-          this.checkExpr(prop.value, env);
+      case "StructExpr": {
+        const decl = this.structs.get(expr.structName);
+        // Structs de módulos nativos têm convenções próprias (campos opcionais,
+        // valores `Any`), e checá-las aqui mudaria o contrato de 25 módulos já
+        // publicados. A checagem de campo vale para structs do usuário.
+        if (!decl || this.nativeTypes.has(expr.structName)) {
+          for (const prop of expr.properties) this.checkExpr(prop.value, env);
+          return { kind: "Struct", name: expr.structName, genericArgs: [] };
         }
-        return { kind: "Struct", name: expr.structName, genericArgs: [] };
+
+        const paramNames = this.declTypeParamNames(decl);
+        // Inferência dos argumentos de tipo a partir dos valores dos campos:
+        // `Box { value: 42 }` → T=Int; `Page { items: [1,2] }` → T=Int, via
+        // unificação estrutural (cobre `[T]`, `Box<T>`, aninhados) — §3.3.
+        const declParams: TypeParameter[] =
+          decl.typeParameters ?? paramNames.map((n) => ({ name: n, bounds: [] }));
+        const subst = new Map<string, FlexType>();
+        const valueTypes = new Map<string, FlexType>();
+
+        for (const prop of expr.properties) {
+          const valueType = this.checkExpr(prop.value, env);
+          valueTypes.set(prop.name, valueType);
+          const field = decl.properties.find((f) => f.name === prop.name);
+          if (field && declParams.length > 0) {
+            this.unifyTypeParams(field.typeAnnotation, valueType, declParams, subst);
+          }
+        }
+
+        const genericArgs = paramNames.map((n) => subst.get(n) ?? ({ kind: "Any" } as FlexType));
+        paramNames.forEach((n, i) => {
+          if (!subst.has(n)) subst.set(n, genericArgs[i]!);
+        });
+
+        // Campo declarado mas ausente / inexistente na struct
+        for (const prop of expr.properties) {
+          const field = decl.properties.find((f) => f.name === prop.name);
+          if (!field) {
+            throw new FlexError(
+              "E2042",
+              `Struct '${expr.structName}' has no field '${prop.name}'`,
+              prop.span ?? expr.span,
+            );
+          }
+          const expected = this.resolveTypeNode(field.typeAnnotation, subst);
+          const actual = valueTypes.get(prop.name);
+          // Sem tipo inferido para o valor, não há o que cobrar: reportar aqui
+          // produziria erro em código correto.
+          if (actual && !this.isTypeAssignable(expected, actual)) {
+            throw new FlexError(
+              "E2043",
+              `Field '${prop.name}' of '${expr.structName}' expects ${this.typeToString(expected)}, got ${this.typeToString(actual)}`,
+              prop.span ?? expr.span,
+            );
+          }
+        }
+
+        this.checkBounds(decl.typeParameters, genericArgs, `'${expr.structName}'`, expr.span);
+        return { kind: "Struct", name: expr.structName, genericArgs };
+      }
 
       case "MapLiteral":
         for (const prop of expr.properties) {
@@ -889,12 +993,21 @@ export class TypeChecker {
             genericArgs: (enumDecl.typeParams ?? []).map(() => ({ kind: "Any" }) as FlexType),
           };
         }
-        // Não valida o campo em si (limitação conhecida — "pula checagem
-        // complexa"), mas registra o tipo do OBJETO no TypeMap: o transpiler
-        // precisa saber se é um struct do usuário para decidir a capitalização
-        // do campo em Go (json.Marshal/Unmarshal só enxerga campo exportado —
-        // RFC-004, onde structs passam a de fato trafegar como JSON).
-        this.checkExpr(expr.object, env);
+        // Registra o tipo do OBJETO no TypeMap: o transpiler precisa saber se é
+        // um struct do usuário para decidir a capitalização do campo em Go
+        // (json.Marshal/Unmarshal só enxerga campo exportado — RFC-004).
+        const objectType = this.checkExpr(expr.object, env);
+
+        // Acesso a campo de struct do usuário: resolve o tipo declarado,
+        // substituindo os parâmetros de tipo pela instanciação (RFC-047 §5).
+        if (objectType.kind === "Struct") {
+          const decl = this.structs.get(objectType.name);
+          const field = decl?.properties.find((f) => f.name === expr.property);
+          if (decl && field) {
+            const subst = this.structSubst(decl, objectType.genericArgs);
+            return this.resolveTypeNode(field.typeAnnotation, subst);
+          }
+        }
         return { kind: "Any" };
 
       case "CallExpr": {
@@ -1009,9 +1122,23 @@ export class TypeChecker {
             );
           }
 
+          // Função genérica: T é inferido dos argumentos no site de chamada
+          // (RFC-047 §3.3) e substituído no retorno.
+          const fnParams = func.typeParameters ?? [];
+          const subst = new Map<string, FlexType>();
+          const argTypes: FlexType[] = [];
+
           for (let i = 0; i < expr.args.length; i++) {
             const argType = this.checkExpr(expr.args[i], env);
-            const paramType = this.resolveTypeNode(func.parameters[i].typeAnnotation);
+            argTypes.push(argType);
+            if (fnParams.length > 0) {
+              this.unifyTypeParams(func.parameters[i]!.typeAnnotation, argType, fnParams, subst);
+            }
+          }
+
+          for (let i = 0; i < expr.args.length; i++) {
+            const paramType = this.resolveTypeNode(func.parameters[i]!.typeAnnotation, subst);
+            const argType = argTypes[i]!;
             if (!this.isTypeAssignable(paramType, argType)) {
               throw new FlexError(
                 "E2013",
@@ -1021,8 +1148,17 @@ export class TypeChecker {
             }
           }
 
+          if (fnParams.length > 0) {
+            this.checkBounds(
+              fnParams,
+              fnParams.map((tp) => subst.get(tp.name) ?? ({ kind: "Any" } as FlexType)),
+              `'${func.name}'`,
+              expr.span,
+            );
+          }
+
           if (func.returnType) {
-            return this.resolveTypeNode(func.returnType);
+            return this.resolveTypeNode(func.returnType, subst);
           }
           return { kind: "Void" };
         }
@@ -1506,6 +1642,54 @@ export class TypeChecker {
           }
         }
 
+        // Método chamado sobre um objeto-trait: a assinatura vem do trait, com os
+        // genéricos do `dyn Repository<Account>` substituídos (RFC-048 §3.2).
+        // Sem isto o retorno sai como `Any` e o chamador perde a checagem.
+        if (expr.caller.kind === "MemberExpr") {
+          const recv = this.checkExpr(expr.caller.object, env);
+          if (recv.kind === "Dyn") {
+            const trait = this.traits.get(recv.traitName);
+            const method = trait?.methods.find((m) => m.name === expr.caller.property);
+            if (!trait || !method) {
+              throw new FlexError(
+                "E2047",
+                `Trait '${recv.traitName}' has no method '${expr.caller.property}'`,
+                expr.caller.span ?? expr.span,
+              );
+            }
+            const subst = new Map<string, FlexType>();
+            (trait.typeParameters ?? []).forEach((tp, i) => {
+              subst.set(tp.name, recv.genericArgs[i] ?? ({ kind: "Any" } as FlexType));
+            });
+            for (const arg of expr.args) this.checkExpr(arg, env);
+            return method.returnType
+              ? this.resolveTypeNode(method.returnType, subst)
+              : { kind: "Void" };
+          }
+        }
+
+        // `.unwrap()` / `.expect(msg)` em Result/Option devolvem o payload da
+        // variante de sucesso, com os genéricos já substituídos. Sem isto o tipo
+        // sai como `Any`, o que (a) desliga a checagem a jusante e (b) faz o Go
+        // receber `any` onde precisa de tipo concreto.
+        if (expr.caller.kind === "MemberExpr") {
+          const prop = expr.caller.property;
+          if (prop === "unwrap" || prop === "expect") {
+            const recvType = this.checkExpr(expr.caller.object, env);
+            if (recvType.kind === "Enum") {
+              const decl = this.enums.get(recvType.name);
+              if (decl) {
+                const success = successVariant(decl);
+                const payload = success?.payload?.[0];
+                if (payload) {
+                  for (const arg of expr.args) this.checkExpr(arg, env);
+                  return this.resolveTypeNode(payload, this.genericSubst(decl, recvType.genericArgs));
+                }
+              }
+            }
+          }
+        }
+
         // Garante que os argumentos da chamada sejam avaliados e gravados no typeMap
         for (const arg of expr.args) {
           this.checkExpr(arg, env);
@@ -1698,6 +1882,153 @@ export class TypeChecker {
    * @param subst substituição de parâmetros de tipo (ex: {T: Int, E: String} ao
    *              resolver o payload de uma variante de `Result<Int, String>`)
    */
+
+  // ===================== Generics de usuário (RFC-047) =====================
+
+  /** Procura `name` na pilha de parâmetros de tipo em escopo. */
+  private lookupTypeParam(name: string): FlexType | undefined {
+    for (let i = this.typeParamScope.length - 1; i >= 0; i--) {
+      const bounds = this.typeParamScope[i]!.get(name);
+      if (bounds) return { kind: "TypeParam", name, bounds };
+    }
+    return undefined;
+  }
+
+  private pushTypeParams(params: TypeParameter[] | undefined): void {
+    const scope = new Map<string, string[]>();
+    for (const p of params ?? []) {
+      if (this.traits.size > 0 || true) {
+        for (const bound of p.bounds) {
+          if (!this.traits.has(bound)) {
+            throw new FlexError(
+              "E2040",
+              `Trait '${bound}' used as a bound on '${p.name}' does not exist`,
+              p.span,
+            );
+          }
+        }
+      }
+      scope.set(p.name, p.bounds);
+    }
+    this.typeParamScope.push(scope);
+  }
+
+  private popTypeParams(): void {
+    this.typeParamScope.pop();
+  }
+
+  /** Nomes dos parâmetros de tipo de uma declaração, venham de onde vierem. */
+  private declTypeParamNames(decl: { typeParameters?: TypeParameter[]; typeParams?: string[] }): string[] {
+    if (decl.typeParameters && decl.typeParameters.length > 0) return decl.typeParameters.map((p) => p.name);
+    return decl.typeParams ?? [];
+  }
+
+  /** Mapa de substituição de uma struct genérica instanciada: `Box<Int>` → {T: Int}. */
+  private structSubst(decl: StructDeclaration, genericArgs: FlexType[]): Map<string, FlexType> {
+    const subst = new Map<string, FlexType>();
+    for (const [i, name] of this.declTypeParamNames(decl).entries()) {
+      subst.set(name, genericArgs[i] ?? { kind: "Any" });
+    }
+    return subst;
+  }
+
+  /**
+   * Verifica os bounds de uma instanciação: `Page<Account>` sob `<T: Comparable>`
+   * exige `impl Comparable for Account` registrado (RFC-047 §5).
+   */
+  private checkBounds(
+    params: TypeParameter[] | undefined,
+    args: FlexType[],
+    where: string,
+    span?: Span,
+  ): void {
+    for (const [i, param] of (params ?? []).entries()) {
+      const arg = args[i];
+      if (!arg || param.bounds.length === 0) continue;
+      // TypeParam repassado adiante: o bound é cobrado onde ele for instanciado.
+      if (arg.kind === "TypeParam") continue;
+      if (arg.kind === "Any") continue;
+
+      for (const bound of param.bounds) {
+        if (!this.typeImplementsTrait(arg, bound)) {
+          throw new FlexError(
+            "E2041",
+            `${this.typeToString(arg)} does not implement '${bound}', required by ${where}`,
+            span,
+          );
+        }
+      }
+    }
+  }
+
+  /**
+   * Unificação estrutural para inferir parâmetros de tipo no site de chamada:
+   * casa a anotação declarada (`[T]`, `Box<T>`, `T`) com o tipo concreto do
+   * argumento, preenchendo `subst`. Primeira ocorrência vence — a checagem de
+   * compatibilidade depois cobra as demais (RFC-047 §3.3).
+   */
+  private unifyTypeParams(
+    declared: TypeNode,
+    actual: FlexType,
+    params: TypeParameter[],
+    subst: Map<string, FlexType>,
+  ): void {
+    const names = params.map((p) => p.name);
+
+    if (declared.kind === "NamedTypeNode") {
+      if (names.includes(declared.name) && !subst.has(declared.name)) {
+        subst.set(declared.name, actual);
+      }
+      return;
+    }
+    if (declared.kind === "ArrayTypeNode" && actual.kind === "Array") {
+      this.unifyTypeParams(declared.elementType, actual.elementType, params, subst);
+      return;
+    }
+    if (declared.kind === "GenericTypeNode") {
+      const args =
+        actual.kind === "Struct" || actual.kind === "Enum" ? actual.genericArgs : [];
+      declared.typeArguments.forEach((argNode, i) => {
+        const concrete = args[i];
+        if (concrete) this.unifyTypeParams(argNode, concrete, params, subst);
+      });
+    }
+  }
+
+  /**
+   * Segurança de objeto (RFC-048 §3.4): um trait só pode virar `dyn` se nenhum
+   * método tiver parâmetro de tipo próprio (o Go não aceita — RFC-047 §7) nem
+   * receber/devolver `Self` por valor (o tamanho é desconhecido atrás da
+   * indireção). Traits que violam seguem utilizáveis como bound genérico.
+   */
+  private assertObjectSafe(traitName: string, span?: Span): void {
+    const trait = this.traits.get(traitName);
+    if (!trait) return;
+
+    for (const method of trait.methods) {
+      const offender = method.parameters.find(
+        (p) => p.typeAnnotation.kind === "NamedTypeNode" && p.typeAnnotation.name === "Self",
+      );
+      const returnsSelf =
+        method.returnType?.kind === "NamedTypeNode" && method.returnType.name === "Self";
+
+      if (offender || returnsSelf) {
+        throw new FlexError(
+          "E2045",
+          `Trait '${traitName}' is not object safe: method '${method.name}' uses 'Self' by value, so it cannot be used as 'dyn ${traitName}'`,
+          span,
+          `use the generic form instead: <T: ${traitName}>`,
+        );
+      }
+    }
+  }
+
+  private typeImplementsTrait(type: FlexType, traitName: string): boolean {
+    const typeName =
+      type.kind === "Struct" || type.kind === "Enum" ? type.name : this.typeToString(type);
+    return this.traitImpls.get(typeName)?.has(traitName) ?? false;
+  }
+
   private resolveTypeNode(node: TypeNode, subst?: Map<string, FlexType>): FlexType {
     switch (node.kind) {
       case "NamedTypeNode":
@@ -1713,8 +2044,37 @@ export class TypeChecker {
         if (node.name === "Array") {
           return { kind: "Array", elementType: { kind: "Any" } };
         }
+        const asParam = this.lookupTypeParam(node.name);
+        if (asParam) return asParam;
         if (this.enums.has(node.name)) return { kind: "Enum", name: node.name, genericArgs: [] };
+        // Nome de trait em posição de tipo, sem `dyn`: sem o marcador o leitor
+        // não distingue despacho estático de dinâmico, então a linguagem exige
+        // a escolha explícita (RFC-048 §3.1).
+        if (this.traits.has(node.name)) {
+          throw new FlexError(
+            "E2046",
+            `'${node.name}' is a trait and cannot be used directly as a type`,
+            node.span,
+            `use 'dyn ${node.name}' for dynamic dispatch, or '<T: ${node.name}>' for static dispatch`,
+          );
+        }
         return { kind: "Struct", name: node.name, genericArgs: [] };
+
+      case "DynTypeNode": {
+        if (!this.traits.has(node.traitName)) {
+          throw new FlexError(
+            "E2044",
+            `'${node.traitName}' is not a trait — 'dyn' requires a trait`,
+            node.span,
+          );
+        }
+        this.assertObjectSafe(node.traitName, node.span);
+        return {
+          kind: "Dyn",
+          traitName: node.traitName,
+          genericArgs: node.typeArguments.map((t) => this.resolveTypeNode(t, subst)),
+        };
+      }
 
       case "ArrayTypeNode":
         return { kind: "Array", elementType: this.resolveTypeNode(node.elementType, subst) };
@@ -1839,6 +2199,24 @@ export class TypeChecker {
 
   private isTypeAssignable(target: FlexType, source: FlexType): boolean {
     if (target.kind === "Any" || source.kind === "Any") return true;
+    // Coerção implícita para objeto-trait: uma struct é aceita onde `dyn Trait`
+    // é esperado se e somente se houver `impl Trait for Struct` (RFC-048 §3.3).
+    if (target.kind === "Dyn") {
+      if (source.kind === "Dyn") return source.traitName === target.traitName;
+      return this.typeImplementsTrait(source, target.traitName);
+    }
+    // A direção inversa perderia informação e exigiria downcast — recusada.
+    if (source.kind === "Dyn") return false;
+
+    // Dentro de uma declaração genérica, T só é compatível com o mesmo T. Isso é
+    // o que dá sentido ao bound: sem ele, T não suporta operação nenhuma (§3.2).
+    if (target.kind === "TypeParam" || source.kind === "TypeParam") {
+      return (
+        target.kind === "TypeParam" &&
+        source.kind === "TypeParam" &&
+        target.name === source.name
+      );
+    }
     if (target.kind === "HashMap" || source.kind === "HashMap") {
       if (target.kind === "HashMap" && source.kind === "HashMap") {
         return (
@@ -1881,6 +2259,11 @@ export class TypeChecker {
       case "String": return "String";
       case "Bool": return "Bool";
       case "Any": return "Any";
+      case "TypeParam": return type.name;
+      case "Dyn":
+        return type.genericArgs.length > 0
+          ? `dyn ${type.traitName}<${type.genericArgs.map((t) => this.typeToString(t)).join(", ")}>`
+          : `dyn ${type.traitName}`;
       case "Void": return "Void";
       case "Map": return "Map";
       case "HashMap":

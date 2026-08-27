@@ -39,3 +39,36 @@ jobs:
 
       # Parity gate (RFC-001): interpretado == compilado, para todo teste
       - run: npm run test:parity
+
+      # Teste do gate de performance (RFC-052 §5.1) — lógica pura, roda em ms
+      - run: npm run test:bench-gate
+
+  # Job separado do `test` de propósito (RFC-052 §3.5): o benchmark é lento e não
+  # deve atrasar o retorno do gate de correção, que é o que bloqueia a maioria dos PRs.
+  benchmark:
+    name: benchmark (orçamento de performance)
+    runs-on: ubuntu-latest
+    # A RFC-052 §3.5 pede o gate em PR e push para main. Tags são pulos deliberados:
+    # este workflow é reusado por release.yml via workflow_call, e travar uma
+    # publicação por variação de benchmark em runner compartilhado custaria mais
+    # do que protegeria.
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      # Sem Go o runner ainda roda, mas pula o modo compilado (RFC-052 §5.3).
+      # Aqui queremos as quatro métricas, então o toolchain é obrigatório.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+
+      - run: npm ci
+
+      # Compara contra benchmarks/baseline.json: reprova acima de 25% de regressão,
+      # avisa entre 10% e 25%, e ignora variação abaixo do piso absoluto de ruído.
+      - run: npm run bench
