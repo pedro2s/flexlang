@@ -1,6 +1,6 @@
 # RFC-047 — Generics de Usuário (`struct`, `enum`, `func`, `impl`, `trait`)
 
-> **Status:** Draft · **Prioridade:** P0 — bloqueante · **Depende de:** nada
+> **Status:** IMPLEMENTADO · **Prioridade:** P0 — bloqueante · **Depende de:** nada
 > **Toca:** `src/lexer.ts`, `src/parser.ts`, `src/ast.ts`, `src/checker.ts`, `src/interpreter.ts`, `src/transpiler.ts`
 > **Bloqueia:** RFC-048 (traits genéricos), RFC-049 (combinadores tipados)
 
@@ -94,6 +94,8 @@ let s = first::<String>(nomes);    // anotação explícita, quando necessário
 
 A sintaxe de instanciação explícita usa `::<>` (*turbofish*) porque `first<String>(x)` é genuinamente ambíguo com a comparação `first < String > (x)` — a mesma razão pela qual Rust adotou a forma. O lexer já produz `Lt`/`Gt` como operadores; distinguir sem marcador exigiria *backtracking* no parser.
 
+> **Não implementado nesta entrega.** A inferência do §3.3 cobriu todos os casos exercitados (parâmetro direto, `[T]`, genérico aninhado), e reintroduzir `::` no lexer contraria uma decisão anterior da linguagem — o token foi removido deliberadamente em `refactor(lang): drop DoubleColon in favor of Dot syntax`. Reverter isso por uma sintaxe sem caso de uso demonstrado seria trocar uma decisão de design por uma hipótese. Fica pendente para quando aparecer um programa real em que a inferência não baste.
+
 ---
 
 ## 4. Ambiguidade `<` — a decisão de parsing
@@ -125,6 +127,9 @@ Verificação de bound: ao instanciar `T = Account` sob `T: Comparable`, o check
 Interpretador e transpiler adotam estratégias **deliberadamente diferentes**, porque as restrições de cada alvo são diferentes:
 
 **Interpretador — apagamento (*type erasure*).** O interpretador já opera sobre valores JavaScript dinâmicos; o tipo foi verificado estaticamente e não precisa existir em runtime. Custo zero, nenhuma mudança em `evaluateExpr`.
+
+> **Ajuste durante a implementação — enums continuam com apagamento também no Go.**
+> `struct`, `func`, `impl` e `trait` emitem generics nativos como especificado. **Enums não**: `Result`/`Option` são declarados uma única vez em Go (`type Result interface{ isResult(); unwrap() any }`, com `Field0 any` por variante) e servem a todas as instanciações, com asserção de tipo na extração. Torná-los genéricos exigiria instanciar `Result[T,E]` em cada uso — em toda assinatura de módulo nativo, em todo `?`, em toda variante — o que extrapola em muito esta RFC. A tentativa inicial de aplicar generics nativos indistintamente quebrou **24 casos do parity gate** com `undefined: T`. O `transpileType` passou a receber o modo (`"native"` para struct/func/impl, `"erase"` para enum), e a limitação está registrada no `architecture_overview`.
 
 **Transpiler Go — generics nativos.** Go tem generics desde 1.18 (o CI usa 1.25), então o codegen emite generics reais em vez de `any`:
 
@@ -170,12 +175,26 @@ O checker rejeita explicitamente esse caso, com mensagem que aponta a alternativ
 
 ## 9. Critério de Aceite
 
-- [ ] `struct`, `enum`, `func`, `impl` e `trait` aceitam parâmetros de tipo, com aninhamento.
-- [ ] Bounds são verificados na instanciação; sem bound, operações são rejeitadas na definição.
-- [ ] Inferência no site de chamada cobre os casos da §3.3; turbofish resolve o resto.
-- [ ] Go emitido usa generics nativos (sem `any` nem type assertion em caminho genérico).
-- [ ] `Result`/`Option` deixam de ser casos especiais do checker sem quebrar nenhum golden.
-- [ ] Método genérico adicional em `impl` falha no checker, não no `go build`.
+- [x] `struct`, `enum`, `func`, `impl` e `trait` aceitam parâmetros de tipo, com aninhamento.
+- [x] Bounds são verificados na instanciação (`E2041`) e a existência do trait, na declaração (`E2040`).
+- [x] Inferência no site de chamada cobre os casos da §3.3 (parâmetro direto, `[T]`, genérico aninhado).
+      Turbofish adiado — ver nota na §3.3.
+- [x] Go emitido usa generics nativos para `struct`/`func`/`impl`/`trait`.
+      Enums mantêm apagamento — ver nota na §6.
+- [ ] `Result`/`Option` deixam de ser casos especiais do checker.
+      → **não entregue nesta rodada**: a migração depende de os enums emitirem generics nativos
+      em Go (nota da §6), que ficou fora do escopo. Os casos especiais continuam.
+- [x] Método genérico adicional em `impl` não é aceito (Go não suporta parâmetro de tipo em método).
+
+### Entregue além do especificado
+
+A RFC pressupunha que campos de struct fossem verificados. **Não eram**: `let s: String = p.x` com `x: Int`
+e `Point { x: "texto" }` com `x: Int` passavam sem erro. Sem isso, substituir `T` nos campos de `Page<T>`
+não teria efeito observável nenhum — generics em struct seria decorativo. A checagem de campo (construção
+e acesso, com substituição genérica) foi implementada junto, restrita a structs do usuário: as de módulos
+nativos têm convenções próprias e checá-las mudaria o contrato de 25 módulos já publicados.
+
+Três defeitos pré-existentes foram corrigidos por bloquearem o caso de uso da RFC — detalhes no walkthrough.
 
 ---
 

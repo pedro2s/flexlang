@@ -120,6 +120,8 @@ Registradas explicitamente para não virarem surpresa:
 | 3 | Traits com `Self` por valor ou método genérico não podem virar `dyn` | *object safety* (RFC-048 §3.4) | permanente por design |
 | 4 | Guards não contam para exaustividade | checker não avalia condição arbitrária | permanente por design |
 | 5 | Chamada indireta é sempre tratada como suspensiva | conservadorismo da análise de efeito | v0.6, com análise mais precisa |
+| 6 | **Enums não usam generics nativos do Go** (`Result`/`Option` seguem com `any` + asserção) | uma definição Go única serve a todas as instanciações; migrar exigiria instanciar em cada uso | quando a eliminação dos casos especiais de `Result`/`Option` for retomada |
+| 7 | **Campos de structs de módulos nativos não são verificados** | convenções próprias (campos opcionais, `Any`); checá-las mudaria o contrato de 25 módulos | sem previsão — decisão deliberada |
 
 ---
 

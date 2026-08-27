@@ -513,8 +513,12 @@ export class Interpreter {
             return await nativeFn.apply(objectInstanceCall, args);
           }
 
-          // Suporte a métodos de HashMap (RFC-023)
-          if (objectInstanceCall instanceof Map) {
+          // Suporte a métodos de HashMap (RFC-023).
+          // Instâncias de struct também são `Map` (ver StructExpr), então sem a
+          // exclusão abaixo um método de usuário chamado `get`/`set`/`len`/...
+          // seria silenciosamente sequestrado por este bloco — `box.get()` virava
+          // `HashMap.get(undefined)` e devolvia `Option.None`.
+          if (objectInstanceCall instanceof Map && !objectInstanceCall.has("__structName")) {
             const evaluatedArgs = [];
             for (const arg of expr.args) {
               evaluatedArgs.push(await this.evaluateExpr(arg, env));
