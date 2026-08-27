@@ -39,7 +39,9 @@
     "test:flexbank": "npx tsx tests/flexbank_integration.ts",
     "test:flexbank-distributed": "npx tsx tests/flexbank_distributed_integration.ts",
     "docs:dev": "npm --prefix reference run dev",
-    "docs:build": "npm --prefix reference run build"
+    "docs:build": "npm --prefix reference run build",
+    "bench": "npx tsx benchmarks/runner.ts",
+    "bench:accept": "npx tsx benchmarks/runner.ts --accept"
   },
   "keywords": [
     "compiler",

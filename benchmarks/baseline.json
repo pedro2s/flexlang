@@ -1,0 +1,28 @@
+{
+  "generatedAt": "2026-08-27T13:41:27.328Z",
+  "platform": "linux-x64",
+  "node": "v22.22.0",
+  "cases": {
+    "array_ops": {
+      "medianMs": 678
+    },
+    "fib": {
+      "medianMs": 2434
+    },
+    "json_roundtrip": {
+      "medianMs": 523
+    },
+    "loop_sum": {
+      "medianMs": 3136
+    },
+    "match_enum": {
+      "medianMs": 1513
+    },
+    "string_build": {
+      "medianMs": 589
+    },
+    "struct_methods": {
+      "medianMs": 1345
+    }
+  }
+}

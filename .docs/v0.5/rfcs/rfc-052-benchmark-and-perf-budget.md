@@ -1,6 +1,6 @@
 # RFC-052 — Suíte de Benchmarks e Orçamento de Performance
 
-> **Status:** Draft · **Prioridade:** P1 · **Depende de:** RFC-051 (é o instrumento que a valida)
+> **Status:** IMPLEMENTADO · **Prioridade:** P1 · **Depende de:** RFC-051 (é o instrumento que a valida)
 > **Toca:** `benchmarks/` (novo), `.github/workflows/ci.yml`, `package.json`
 
 ---
