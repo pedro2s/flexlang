@@ -43,6 +43,12 @@ export type FlexType =
    * argumento concreto.
    */
   | { kind: "TypeParam"; name: string; bounds: string[] }
+  /**
+   * Objeto-trait (RFC-048): qualquer valor cujo tipo implemente `traitName`,
+   * com o método resolvido em runtime. Distinto de `TypeParam` com bound, que
+   * é resolvido em compilação e não permite coleção heterogênea.
+   */
+  | { kind: "Dyn"; traitName: string; genericArgs: FlexType[] }
   | { kind: "Void" }
   | { kind: "Any" }; // Usado quando falha a inferência para evitar de dar 'cascade' de erros
 
@@ -856,12 +862,28 @@ export class TypeChecker {
             elementType: expected?.kind === "Array" ? expected.elementType : { kind: "Any" },
           };
         }
-        const firstType = this.checkExpr(
-          expr.elements[0],
-          env,
-          expected?.kind === "Array" ? expected.elementType : undefined,
-        );
-        // Valida que todos os outros são do mesmo tipo
+        const hint = expected?.kind === "Array" ? expected.elementType : undefined;
+
+        // Com um tipo esperado (`let xs: [dyn Shape] = [...]`), cada elemento é
+        // checado contra ele e o array assume esse tipo. É o que permite coleção
+        // heterogênea de objeto-trait (RFC-048 §3.1) — sem o contexto, o array
+        // assumiria o tipo do primeiro elemento e recusaria os demais.
+        if (hint) {
+          for (const [i, element] of expr.elements.entries()) {
+            const elementType = this.checkExpr(element, env, hint);
+            if (!this.isTypeAssignable(hint, elementType)) {
+              throw new FlexError(
+                "E2021",
+                `Array element ${i + 1} must be ${this.typeToString(hint)}, got ${this.typeToString(elementType)}`,
+                element.span ?? expr.span,
+              );
+            }
+          }
+          return { kind: "Array", elementType: hint };
+        }
+
+        const firstType = this.checkExpr(expr.elements[0], env);
+        // Sem tipo esperado, o array assume o tipo do primeiro elemento.
         for (let i = 1; i < expr.elements.length; i++) {
           const nextType = this.checkExpr(expr.elements[i], env);
           if (!this.isTypeAssignable(firstType, nextType)) {
@@ -1620,6 +1642,32 @@ export class TypeChecker {
           }
         }
 
+        // Método chamado sobre um objeto-trait: a assinatura vem do trait, com os
+        // genéricos do `dyn Repository<Account>` substituídos (RFC-048 §3.2).
+        // Sem isto o retorno sai como `Any` e o chamador perde a checagem.
+        if (expr.caller.kind === "MemberExpr") {
+          const recv = this.checkExpr(expr.caller.object, env);
+          if (recv.kind === "Dyn") {
+            const trait = this.traits.get(recv.traitName);
+            const method = trait?.methods.find((m) => m.name === expr.caller.property);
+            if (!trait || !method) {
+              throw new FlexError(
+                "E2047",
+                `Trait '${recv.traitName}' has no method '${expr.caller.property}'`,
+                expr.caller.span ?? expr.span,
+              );
+            }
+            const subst = new Map<string, FlexType>();
+            (trait.typeParameters ?? []).forEach((tp, i) => {
+              subst.set(tp.name, recv.genericArgs[i] ?? ({ kind: "Any" } as FlexType));
+            });
+            for (const arg of expr.args) this.checkExpr(arg, env);
+            return method.returnType
+              ? this.resolveTypeNode(method.returnType, subst)
+              : { kind: "Void" };
+          }
+        }
+
         // `.unwrap()` / `.expect(msg)` em Result/Option devolvem o payload da
         // variante de sucesso, com os genéricos já substituídos. Sem isto o tipo
         // sai como `Any`, o que (a) desliga a checagem a jusante e (b) faz o Go
@@ -1947,6 +1995,34 @@ export class TypeChecker {
     }
   }
 
+  /**
+   * Segurança de objeto (RFC-048 §3.4): um trait só pode virar `dyn` se nenhum
+   * método tiver parâmetro de tipo próprio (o Go não aceita — RFC-047 §7) nem
+   * receber/devolver `Self` por valor (o tamanho é desconhecido atrás da
+   * indireção). Traits que violam seguem utilizáveis como bound genérico.
+   */
+  private assertObjectSafe(traitName: string, span?: Span): void {
+    const trait = this.traits.get(traitName);
+    if (!trait) return;
+
+    for (const method of trait.methods) {
+      const offender = method.parameters.find(
+        (p) => p.typeAnnotation.kind === "NamedTypeNode" && p.typeAnnotation.name === "Self",
+      );
+      const returnsSelf =
+        method.returnType?.kind === "NamedTypeNode" && method.returnType.name === "Self";
+
+      if (offender || returnsSelf) {
+        throw new FlexError(
+          "E2045",
+          `Trait '${traitName}' is not object safe: method '${method.name}' uses 'Self' by value, so it cannot be used as 'dyn ${traitName}'`,
+          span,
+          `use the generic form instead: <T: ${traitName}>`,
+        );
+      }
+    }
+  }
+
   private typeImplementsTrait(type: FlexType, traitName: string): boolean {
     const typeName =
       type.kind === "Struct" || type.kind === "Enum" ? type.name : this.typeToString(type);
@@ -1971,7 +2047,34 @@ export class TypeChecker {
         const asParam = this.lookupTypeParam(node.name);
         if (asParam) return asParam;
         if (this.enums.has(node.name)) return { kind: "Enum", name: node.name, genericArgs: [] };
+        // Nome de trait em posição de tipo, sem `dyn`: sem o marcador o leitor
+        // não distingue despacho estático de dinâmico, então a linguagem exige
+        // a escolha explícita (RFC-048 §3.1).
+        if (this.traits.has(node.name)) {
+          throw new FlexError(
+            "E2046",
+            `'${node.name}' is a trait and cannot be used directly as a type`,
+            node.span,
+            `use 'dyn ${node.name}' for dynamic dispatch, or '<T: ${node.name}>' for static dispatch`,
+          );
+        }
         return { kind: "Struct", name: node.name, genericArgs: [] };
+
+      case "DynTypeNode": {
+        if (!this.traits.has(node.traitName)) {
+          throw new FlexError(
+            "E2044",
+            `'${node.traitName}' is not a trait — 'dyn' requires a trait`,
+            node.span,
+          );
+        }
+        this.assertObjectSafe(node.traitName, node.span);
+        return {
+          kind: "Dyn",
+          traitName: node.traitName,
+          genericArgs: node.typeArguments.map((t) => this.resolveTypeNode(t, subst)),
+        };
+      }
 
       case "ArrayTypeNode":
         return { kind: "Array", elementType: this.resolveTypeNode(node.elementType, subst) };
@@ -2096,6 +2199,15 @@ export class TypeChecker {
 
   private isTypeAssignable(target: FlexType, source: FlexType): boolean {
     if (target.kind === "Any" || source.kind === "Any") return true;
+    // Coerção implícita para objeto-trait: uma struct é aceita onde `dyn Trait`
+    // é esperado se e somente se houver `impl Trait for Struct` (RFC-048 §3.3).
+    if (target.kind === "Dyn") {
+      if (source.kind === "Dyn") return source.traitName === target.traitName;
+      return this.typeImplementsTrait(source, target.traitName);
+    }
+    // A direção inversa perderia informação e exigiria downcast — recusada.
+    if (source.kind === "Dyn") return false;
+
     // Dentro de uma declaração genérica, T só é compatível com o mesmo T. Isso é
     // o que dá sentido ao bound: sem ele, T não suporta operação nenhuma (§3.2).
     if (target.kind === "TypeParam" || source.kind === "TypeParam") {
@@ -2148,6 +2260,10 @@ export class TypeChecker {
       case "Bool": return "Bool";
       case "Any": return "Any";
       case "TypeParam": return type.name;
+      case "Dyn":
+        return type.genericArgs.length > 0
+          ? `dyn ${type.traitName}<${type.genericArgs.map((t) => this.typeToString(t)).join(", ")}>`
+          : `dyn ${type.traitName}`;
       case "Void": return "Void";
       case "Map": return "Map";
       case "HashMap":

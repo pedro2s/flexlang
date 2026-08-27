@@ -9,6 +9,7 @@ export enum TokenType {
   Scope = "SCOPE",
   Spawn = "SPAWN",
   Trait = "TRAIT",
+  Dyn = "DYN",
   Import = "IMPORT",
   From = "FROM",
   Print = "PRINT",
@@ -146,7 +147,20 @@ export interface ExpressionStatement {
 export type TypeNode =
   | NamedTypeNode
   | GenericTypeNode
-  | ArrayTypeNode;
+  | ArrayTypeNode
+  | DynTypeNode;
+
+/**
+ * Objeto-trait: `dyn Shape`, `dyn Repository<Account>` (RFC-048 §3.1).
+ * O marcador `dyn` é obrigatório — sem ele `s: Shape` pareceria um tipo
+ * concreto, escondendo do leitor que o despacho é resolvido em runtime.
+ */
+export interface DynTypeNode {
+  kind: "DynTypeNode";
+  traitName: string;
+  typeArguments: TypeNode[];
+  span?: Span;
+}
 
 /**
  * Parâmetro de tipo declarado por `struct Box<T>`, `func first<T>`, etc. (RFC-047).

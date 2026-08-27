@@ -1370,6 +1370,13 @@ export class GoTranspiler {
           return typeNode.name; // tipo injetado pela stdlib (Request, Response, ...)
       }
     }
+    if (typeNode.kind === "DynTypeNode") {
+      const targs =
+        typeNode.typeArguments.length > 0
+          ? `[${typeNode.typeArguments.map((t) => this.transpileType(t, typeParams, mode)).join(", ")}]`
+          : "";
+      return `${this.goIdent(typeNode.traitName)}${targs}`;
+    }
     if (typeNode.kind === "ArrayTypeNode") {
       return `[]${this.transpileType(typeNode.elementType, typeParams)}`;
     }
@@ -1450,6 +1457,16 @@ export class GoTranspiler {
         // Dentro de uma função/tipo genérico, o parâmetro sai com o próprio nome:
         // o Go tem generics nativos, então `T` é `T` (RFC-047 §6).
         return type.name;
+      case "Dyn": {
+        // Objeto-trait vira a própria interface Go, que já é referência
+        // (RFC-048 §4) — não há `Box<dyn Trait>` a expor. Trait genérico
+        // precisa ser instanciado: `dyn Repository<Account>` → `Repository[Account]`.
+        const targs =
+          type.genericArgs.length > 0
+            ? `[${type.genericArgs.map((a) => this.goType(a)).join(", ")}]`
+            : "";
+        return `${this.goIdent(type.traitName)}${targs}`;
+      }
       case "Enum":
         this.markBuiltinUse(type.name);
         return this.goIdent(type.name);

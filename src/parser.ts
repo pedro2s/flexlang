@@ -771,6 +771,19 @@ export class Parser {
   }
 
   private parseTypeAnnotation(): TypeNode {
+    // `dyn Trait` / `dyn Trait<T>` — objeto-trait (RFC-048 §3.1)
+    if (this.current().type === TokenType.Dyn) {
+      const dynToken = this.consume(TokenType.Dyn);
+      const traitToken = this.consume(TokenType.Identifier);
+      const typeArguments = this.parseTypeArgumentList();
+      return {
+        kind: "DynTypeNode",
+        traitName: traitToken.value,
+        typeArguments,
+        span: this.spanFrom(dynToken, traitToken),
+      };
+    }
+
     if (this.current().type === TokenType.LBracket) {
       const startToken = this.consume(TokenType.LBracket);
       const elementType = this.parseTypeAnnotation();

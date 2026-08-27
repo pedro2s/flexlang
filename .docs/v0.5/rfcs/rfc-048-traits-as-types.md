@@ -1,6 +1,6 @@
 # RFC-048 — `trait` como Tipo: Polimorfismo e Injeção de Dependência
 
-> **Status:** Draft · **Prioridade:** P0 — bloqueante · **Depende de:** RFC-047 (traits genéricos)
+> **Status:** IMPLEMENTADO · **Prioridade:** P0 — bloqueante · **Depende de:** RFC-047 (traits genéricos)
 > **Toca:** `src/checker.ts`, `src/interpreter.ts`, `src/transpiler.ts`
 
 ---
@@ -144,12 +144,30 @@ Esse par de linhas é o critério de aceite mais importante da release inteira.
 
 ## 7. Critério de Aceite
 
-- [ ] `dyn Trait` é aceito em parâmetro, retorno, campo, coleção e variável.
-- [ ] Coerção implícita de struct para `dyn Trait` com `impl` visível; rejeitada sem `impl`.
-- [ ] Forma estática `<S: Trait>` disponível e sem custo de indireção.
-- [ ] Traits não *object safe* rejeitados como `dyn`, com mensagem acionável.
-- [ ] Despacho dinâmico idêntico nos dois modos, inclusive com mutação.
-- [ ] `TransferService` do PRD §3.1 testado com adaptador em memória, sem banco.
+- [x] `dyn Trait` é aceito em parâmetro, retorno, campo, coleção e variável.
+- [x] Coerção implícita de struct para `dyn Trait` com `impl` visível; rejeitada sem `impl` (`E2013`).
+- [x] Forma estática `<S: Trait>` disponível e sem custo de indireção — **já entregue pela RFC-047** (bounds).
+- [x] Traits não *object safe* rejeitados como `dyn`, com mensagem acionável (`E2045`).
+- [x] Despacho dinâmico idêntico nos dois modos, inclusive com mutação (`mut self` via `dyn`).
+- [x] `TransferService` do PRD §3.1 rodando nos dois modos, trocando adaptador Postgres por em-memória
+      sem tocar no domínio (`tests/58_dyn_traits.flex`).
+
+### Diagnósticos introduzidos
+
+| Código | Situação |
+|---|---|
+| `E2044` | `dyn X` onde `X` não é trait |
+| `E2045` | trait não *object safe* usado como `dyn` |
+| `E2046` | nome de trait usado como tipo sem `dyn` — sugere `dyn T` ou `<T: Trait>` |
+| `E2047` | método inexistente no trait, chamado sobre `dyn` |
+
+### Ajustes que a implementação exigiu
+
+1. **Método sobre `dyn` precisava resolver pela assinatura do trait.** Sem isso o retorno saía como `Any`, o que além de desligar a checagem a jusante fazia o transpiler perder a informação de que o valor era struct do usuário — e o Go gerado acessava `conta.balance` em vez de `conta.Balance`.
+2. **Array heterogêneo exigiu tipagem contextual.** `let formas: [dyn Shape] = [Circle{...}, Square{...}]` falhava com "Array elements must be of the same type": o array assumia o tipo do primeiro elemento. Agora, havendo tipo esperado, cada elemento é checado contra ele e o array assume esse tipo.
+3. **Trait genérico precisa ser instanciado em Go.** `dyn Repository<Account>` → `Repository[Account]`; sem isso, `cannot use generic type Repository[T any] without instantiation`.
+
+**Nota sobre object safety:** a regra de "método com parâmetro de tipo próprio" não é alcançável hoje — o parser não aceita parâmetros de tipo em método de trait. A verificação implementada cobre `Self` por valor, que é a condição que de fato pode ocorrer.
 
 ---
 
