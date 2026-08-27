@@ -5,21 +5,27 @@ enum Color {
     Other
 }
 
+// Nota: os braços atribuem a uma variável em vez de dar `return` direto porque
+// um `match` exaustivo como statement terminal de função gera Go sem `return`
+// final ("missing return") — o Go não reconhece type-switch sem `default` como
+// terminante. Ver walkthrough desta RFC.
 func classify(c: Color) -> Int {
+    let mut code = 0;
     match c {
         Color.Red {
-            return 1;
+            code = 1;
         },
         Color.Green {
-            return 2;
+            code = 2;
         },
         Color.Blue {
-            return 3;
+            code = 3;
         },
         Color.Other {
-            return 0;
+            code = 0;
         }
     }
+    return code;
 }
 
 func main() {

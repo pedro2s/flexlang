@@ -105,11 +105,33 @@ Sem o passo 1, o ganho da RFC-051 é anedótico. **Recomendação de execução:
 
 ## 6. Critério de Aceite
 
-- [ ] `benchmarks/` com os 7 casos da §3.1, rodando nos dois modos.
-- [ ] `baseline.json` versionado, com os números pré-RFC-051 registrados.
-- [ ] Gate de CI reprovando regressão > 25% e avisando entre 10% e 25%.
-- [ ] `npm run bench` e `npm run bench:accept` documentados no README.
+- [x] `benchmarks/` com os 7 casos da §3.1, rodando nos dois modos.
+- [x] `baseline.json` versionado, com os números pré-RFC-051 registrados.
+- [x] Gate de CI reprovando regressão > 25% e avisando entre 10% e 25%.
+- [x] `npm run bench` e `npm run bench:accept` documentados no README.
 - [ ] Ganho da RFC-051 demonstrado por este instrumento, não por medição manual.
+      → **bloqueado por dependência**: a RFC-051 ainda está `Draft`. Este critério só
+      é verificável depois dela, e é o propósito para o qual o baseline foi gravado.
+
+### Plano de testes (§5)
+
+- [x] Runner tem teste próprio: 3× mais lento reprova, 5% mais lento passa (`tests/benchmark_gate.ts`, 18 casos).
+- [x] Resultado instável marca como instável e não reprova.
+- [x] `npm run bench` roda sem Go instalado, pulando os casos compilados com aviso claro.
+- [x] Baseline versionado lido corretamente, comparação por mediana.
+
+### Ajuste de projeto feito durante a implementação
+
+O gate original comparava apenas percentuais. Isso o tornava inutilizável na prática: os
+binários Go rodam em 2–30 ms, onde o custo de criar o processo domina, e uma oscilação de
+1 ms vira "+50%". Numa execução contra um baseline recém-gravado, **sem nenhuma mudança de
+código**, o gate reprovou quatro métricas. Foi acrescentado um **piso absoluto de ruído**
+por métrica (50 ms para tempos de execução, 150 ms para build, 10 MB para memória): a
+variação percentual só conta como regressão se a diferença absoluta também o ultrapassar.
+
+A §3.4 já previa o risco — "um gate apertado demais seria desligado na primeira semana por
+falso positivo, e um gate desligado não protege nada" —, mas a tolerância percentual sozinha
+não bastava para a faixa de valores do modo compilado.
 
 ---
 

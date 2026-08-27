@@ -1,3 +1,7 @@
+// RFC-052 — Serialização/parsing JSON: 1.000 roundtrips
+// Usa `match` em vez de `.unwrap()` porque o transpiler emite `unwrap()` como
+// `any` (sem type assertion), o que não compila ao passar o valor adiante para
+// um parâmetro tipado. Ver walkthrough desta RFC.
 import { json } from "encoding/json";
 
 func main() {
@@ -8,12 +12,20 @@ func main() {
         tags: ["performance", "benchmark", "v0.5"]
     };
     let mut i = 0;
+    let mut ok = 0;
     while i < 1000 {
-        let serialized = json.stringify(data);
-        let parsed = json.parse(serialized);
+        match json.stringify(data) {
+            Result.Ok(serialized) {
+                match json.parse(serialized) {
+                    Result.Ok(parsed) { ok = ok + 1; },
+                    Result.Err(e) { }
+                }
+            },
+            Result.Err(e) { }
+        }
         i = i + 1;
     }
-    print("ok");
+    print(ok);
 }
 
 main();

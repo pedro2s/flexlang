@@ -1,28 +1,50 @@
 {
-  "generatedAt": "2026-08-27T13:41:27.328Z",
+  "generatedAt": "2026-08-27T14:01:17.074Z",
   "platform": "linux-x64",
   "node": "v22.22.0",
+  "go": "go version go1.26.5 linux/amd64",
   "cases": {
     "array_ops": {
-      "medianMs": 678
+      "interpretedMs": 656,
+      "compiledMs": 3,
+      "buildMs": 556,
+      "peakMemKb": 144308
     },
     "fib": {
-      "medianMs": 2434
+      "interpretedMs": 2422,
+      "compiledMs": 3,
+      "buildMs": 512,
+      "peakMemKb": 140812
     },
     "json_roundtrip": {
-      "medianMs": 523
+      "interpretedMs": 537,
+      "compiledMs": 6,
+      "buildMs": 549,
+      "peakMemKb": 142896
     },
     "loop_sum": {
-      "medianMs": 3136
+      "interpretedMs": 3136,
+      "compiledMs": 2,
+      "buildMs": 532,
+      "peakMemKb": 141024
     },
     "match_enum": {
-      "medianMs": 1513
+      "interpretedMs": 1665,
+      "compiledMs": 3,
+      "buildMs": 775,
+      "peakMemKb": 138600
     },
     "string_build": {
-      "medianMs": 589
+      "interpretedMs": 590,
+      "compiledMs": 29,
+      "buildMs": 586,
+      "peakMemKb": 142380
     },
     "struct_methods": {
-      "medianMs": 1345
+      "interpretedMs": 1561,
+      "compiledMs": 2,
+      "buildMs": 623,
+      "peakMemKb": 140524
     }
   }
 }
