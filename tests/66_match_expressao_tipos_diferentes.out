@@ -1,0 +1,6 @@
+error[E2035]: match arms must produce the same type: arm 0 produces Int but arm 1 produces String
+ --> tests/66_match_expressao_tipos_diferentes.flex:8:9
+  |
+8 | let v = match e {
+  |         ^^^^^^^^^
+  |

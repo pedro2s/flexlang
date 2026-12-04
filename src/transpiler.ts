@@ -6,7 +6,12 @@ import type {
   EnumDeclaration,
   FunctionDeclaration,
   Parameter,
-  StructDeclaration, TypeParameter,} from "./ast";
+  StructDeclaration,
+  TypeParameter,
+  MatchStmt,
+  MatchExpr,
+  MatchArm,
+} from "./ast";
 import type { FlexType, TypeMap } from "./checker";
 import * as path from "path";
 import { builtinEnums, isBuiltinType, successVariant } from "./stdlib";
@@ -763,10 +768,27 @@ export class GoTranspiler {
   }
 
   private transpileMatch(stmt: Extract<Stmt, { kind: "MatchStmt" }>): void {
+    this.transpileMatchInner(stmt, undefined);
+  }
+
+  /**
+   * Transpilha um `match` (statement) ou o código de um `match` de expressão
+   * (quando `resultVar` é informado, cada braço atribui o valor — a última
+   * expressão do bloco — na variável de resultado).
+   */
+  private transpileMatchInner(stmt: MatchStmt | MatchExpr, resultVar?: string): void {
     const subject = this.transpileExpr(stmt.value);
     const genericArgs = this.genericArgsOf(stmt.value);
     const hasBinders = stmt.arms.some((arm) => arm.binders.length > 0);
     const bound = this.nextTmp("m");
+
+    // Com guard, o codegen emite `if` encadeados sobre asserção de tipo
+    // (Go não aceita condição em case de type-switch), preservando a ordem
+    // dos braços (RFC-050 §5).
+    if (stmt.arms.some((arm) => arm.guard)) {
+      this.transpileMatchGuarded(stmt, subject, genericArgs, resultVar);
+      return;
+    }
 
     // A exhaustiveness já foi validada pelo checker, então o `default` é
     // inalcançável em termos de semântica. Ele é emitido mesmo assim por uma
@@ -776,11 +798,21 @@ export class GoTranspiler {
     // o checker já ter provado que todos os caminhos retornam.
     this.emitLine(hasBinders ? `switch ${bound} := ${subject}.(type) {` : `switch ${subject}.(type) {`);
 
+    let hasWildcard = false;
     for (const arm of stmt.arms) {
-      const decl = this.enums.get(arm.enumName);
-      const payload = decl?.variants.find((v) => v.name === arm.variantName)?.payload ?? [];
+      if (arm.pattern === "wildcard") {
+        // O wildcard `_` é o `default` do switch (RFC-050 §3.1/§5).
+        hasWildcard = true;
+        this.emitLine(`default:`);
+        this.indent();
+        this.transpileMatchArmBody(arm, resultVar);
+        this.dedent();
+        continue;
+      }
+      const decl = this.enums.get(arm.enumName!);
+      const payload = decl?.variants.find((v) => v.name === arm.variantName!)?.payload ?? [];
 
-      this.emitLine(`case ${this.variantTypeName(arm.enumName, arm.variantName, arm.binders.length)}:`);
+      this.emitLine(`case ${this.variantTypeName(arm.enumName!, arm.variantName!, arm.binders.length)}:`);
       this.indent();
       for (let i = 0; i < arm.binders.length; i++) {
         const binder = arm.binders[i]!;
@@ -789,20 +821,113 @@ export class GoTranspiler {
         } else {
           const { cast } = this.payloadAccess(decl, payload[i], genericArgs);
           this.emitLine(`${this.goIdent(binder)} := ${bound}.Field${i}${cast}`);
-          this.emitDiscardIfUnused(binder, arm.body.body);
+          this.emitMatchBinderDiscardIfUnused(binder, arm);
         }
       }
-      this.transpileStmts(arm.body.body);
+      this.transpileMatchArmBody(arm, resultVar);
       this.dedent();
     }
 
-    // `default` inalcançável, emitido por exigência do codegen (ver comentário acima).
-    this.emitLine(`default:`);
-    this.indent();
-    this.emitLine(`panic("unreachable: exhaustive match")`);
-    this.dedent();
+    if (!hasWildcard) {
+      // `default` inalcançável, emitido por exigência do codegen (ver comentário acima).
+      this.emitLine(`default:`);
+      this.indent();
+      this.emitLine(`panic("unreachable: exhaustive match")`);
+      this.dedent();
+    }
 
     this.emitLine(`}`);
+  }
+
+  /**
+   * Transpilha o corpo de um braço de `match`. Em um match de expressão
+   * (`resultVar` informado), a última expressão do bloco é atribuída à
+   * variável de resultado.
+   */
+  private transpileMatchArmBody(arm: MatchArm, resultVar?: string): void {
+    const stmts = arm.body.body;
+    for (let i = 0; i < stmts.length; i++) {
+      const stmt = stmts[i]!;
+      if (resultVar !== undefined && i === stmts.length - 1 && stmt.kind === "ExpressionStatement") {
+        this.emitLine(`${resultVar} = ${this.transpileExpr(stmt.expression)};`);
+      } else {
+        this.transpileStmt(stmt, stmts.slice(i + 1));
+      }
+    }
+  }
+
+  /**
+   * Transpilos um `match` com guard (RFC-050 §5): o codegen emite `if`
+   * encadeados sobre asserção de tipo, preservando a ordem dos braços.
+   */
+  private transpileMatchGuarded(
+    stmt: MatchStmt | MatchExpr,
+    subject: string,
+    genericArgs: FlexType[],
+    resultVar: string | undefined,
+  ): void {
+    // Flag que registra se algum braço executou: como os braços são testados
+    // na ordem de escrita, o primeiro que casa (padrão e, se houver, guard)
+    // executa e os demais são ignorados.
+    const matched = this.nextTmp("mm");
+    this.emitLine(`var ${matched} bool;`);
+
+    for (const arm of stmt.arms) {
+      // Cada braço só executa se nenhum braço anterior executou.
+      this.emitLine(`if !${matched} {`);
+      this.indent();
+
+      if (arm.pattern === "wildcard") {
+        // Wildcard: último braço; roda quando nenhum braço anterior casou.
+        if (arm.guard) {
+          this.emitLine(`if ${this.transpileExpr(arm.guard)} {`);
+          this.indent();
+          this.transpileMatchArmBody(arm, resultVar);
+          this.emitLine(`${matched} = true`);
+          this.dedent();
+          this.emitLine(`}`);
+        } else {
+          this.transpileMatchArmBody(arm, resultVar);
+          this.emitLine(`${matched} = true`);
+        }
+      } else {
+        const decl = this.enums.get(arm.enumName!);
+        const payload = decl?.variants.find((v) => v.name === arm.variantName!)?.payload ?? [];
+        const caseType = this.variantTypeName(arm.enumName!, arm.variantName!, arm.binders.length);
+        this.emitLine(`if v, ok := ${subject}.(${caseType}); ok {`);
+        this.indent();
+        for (let i = 0; i < arm.binders.length; i++) {
+          const binder = arm.binders[i]!;
+          if (binder === "_") {
+            this.emitLine(`_ = v.Field${i}`);
+          } else {
+            const { cast } = this.payloadAccess(decl, payload[i], genericArgs);
+            this.emitLine(`${this.goIdent(binder)} := v.Field${i}${cast}`);
+            this.emitMatchBinderDiscardIfUnused(binder, arm);
+          }
+        }
+        if (arm.binders.length === 0) {
+          // `v` precisa ser referenciado para o Go não reclamar do unused.
+          this.emitLine(`_ = v`);
+        }
+        if (arm.guard) {
+          this.emitLine(`if ${this.transpileExpr(arm.guard)} {`);
+          this.indent();
+          this.transpileMatchArmBody(arm, resultVar);
+          this.emitLine(`${matched} = true`);
+          this.dedent();
+          this.emitLine(`}`);
+        } else {
+          this.transpileMatchArmBody(arm, resultVar);
+          this.emitLine(`${matched} = true`);
+        }
+        this.emitLine(`}`);
+        this.dedent();
+      }
+
+      this.emitLine(`}`);
+      this.dedent();
+    }
   }
 
   // =========== EXPRESSÕES ===========
@@ -895,6 +1020,22 @@ export class GoTranspiler {
 
       case "CatchExpr":
         return this.transpileCatch(expr);
+
+      case "MatchExpr": {
+        // RFC-050 §3.3: `match` como expressão. Go não tem `switch` como
+        // expressão: declaramos uma variável de resultado antes do `switch`
+        // e atribuímos em cada braço (padrão idiomático em Go).
+        const matchType = this.types.get(expr);
+        if (!matchType) {
+          throw new Error(
+            "TranspileError: cannot resolve the type of a match expression (missing type information)",
+          );
+        }
+        const result = this.nextTmp("m");
+        this.emitLine(`var ${result} ${this.goType(matchType)};`);
+        this.transpileMatchInner(expr, result);
+        return result;
+      }
 
       case "LambdaExpr": {
         // Lambda vira closure literal em Go: func(params) ReturnType { body }
@@ -1624,6 +1765,27 @@ export class GoTranspiler {
     }
   }
 
+  /**
+   * No braço de um `match` com guard, o binder pode ser lido no corpo ou na
+   * condição do guard — nesse caso não emitimos o descarte.
+   */
+  private emitMatchBinderDiscardIfUnused(name: string, arm: MatchArm): void {
+    if (name === "_") return;
+    if (this.funcDepth === 0) return;
+    if (this.isUsedIn(arm.body.body, name)) return;
+    if (arm.guard && this.isUsedInExpr(arm.guard, name)) return;
+    this.emitLine(`_ = ${this.goIdent(name)}`);
+  }
+
+  /** Verifica se `name` aparece em uma expressão (usado por guards de match). */
+  private isUsedInExpr(expr: Expr, name: string): boolean {
+    let used = false;
+    this.walkExpr(expr, (e) => {
+      if (e.kind === "Identifier" && e.symbol === name) used = true;
+    });
+    return used;
+  }
+
   private isUsedIn(stmts: Stmt[], name: string): boolean {
     let used = false;
     const visit = (expr: Expr) => {
@@ -1689,7 +1851,10 @@ export class GoTranspiler {
         break;
       case "MatchStmt":
         this.walkExpr(stmt.value, visit);
-        stmt.arms.forEach((arm) => walkAll(arm.body.body));
+        for (const arm of stmt.arms) {
+          if (arm.guard) this.walkExpr(arm.guard, visit);
+          walkAll(arm.body.body);
+        }
         break;
       case "FunctionDeclaration":
         walkAll(stmt.body.body);
@@ -1755,6 +1920,13 @@ export class GoTranspiler {
         break;
       case "LambdaExpr":
         for (const s of expr.body.body) this.walkStmt(s, visit);
+        break;
+      case "MatchExpr":
+        this.walkExpr(expr.value, visit);
+        for (const arm of expr.arms) {
+          if (arm.guard) this.walkExpr(arm.guard, visit);
+          for (const s of arm.body.body) this.walkStmt(s, visit);
+        }
         break;
       default:
         break;

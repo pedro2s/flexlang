@@ -1,6 +1,6 @@
 # RFC-050 — `match` Completo: Wildcard, Guards e Expressão
 
-> **Status:** Draft · **Prioridade:** P1 · **Depende de:** RFC-047 (generics, para `match` sobre tipos genéricos)
+> **Status:** IMPLEMENTADO · **Prioridade:** P1 · **Depende de:** RFC-047 (generics, para `match` sobre tipos genéricos)
 > **Toca:** `src/lexer.ts`, `src/parser.ts`, `src/ast.ts`, `src/checker.ts`, `src/interpreter.ts`, `src/transpiler.ts`
 
 ---

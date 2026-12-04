@@ -10,6 +10,9 @@ import type {
   ImportDeclaration,
   Span,
   TypeParameter,
+  MatchStmt,
+  MatchExpr,
+  MatchArm,
 } from "./ast";
 import { builtinEnums, isBuiltinType, successVariant } from "./stdlib";
 import { registry } from "./modules/registry";
@@ -633,68 +636,246 @@ export class TypeChecker {
         break;
 
       case "MatchStmt":
-        const matchValueType = this.checkExpr(stmt.value, env);
-        if (matchValueType.kind !== "Enum" && matchValueType.kind !== "Any") {
-          throw new FlexError(
-            "E2029",
-            `match expression must be an Enum, got ${this.typeToString(matchValueType)}`,
-            stmt.value.span ?? stmt.span,
-          );
-        }
-
-        const enumDeclMatch = matchValueType.kind === "Enum" ? this.enums.get(matchValueType.name) : undefined;
-        const matchedVariants = new Set<string>();
-
-        for (const arm of stmt.arms) {
-          if (enumDeclMatch && arm.enumName !== enumDeclMatch.name) {
-            throw new FlexError(
-              "E2030",
-              `match arm is for enum '${arm.enumName}', but matching on '${enumDeclMatch.name}'`,
-              arm.span ?? stmt.span,
-            );
-          }
-          const eDecl = this.enums.get(arm.enumName);
-          if (!eDecl) throw new FlexError("E2027", `ReferenceError: Enum '${arm.enumName}' not found`, arm.span ?? stmt.span);
-          const variant = eDecl.variants.find((v) => v.name === arm.variantName);
-          if (!variant) throw new FlexError("E2014", `ReferenceError: Variant '${arm.variantName}' not found`, arm.span ?? stmt.span);
-
-          const payloadTypes = variant.payload || [];
-          if (payloadTypes.length !== arm.binders.length) {
-            throw new FlexError(
-              "E2031",
-              `Match arm binds ${arm.binders.length} variables, but variant '${arm.variantName}' has ${payloadTypes.length} fields`,
-              arm.span ?? stmt.span,
-            );
-          }
-
-          // Os binders recebem o payload já com T/E trocados pelos tipos concretos
-          // da instanciação sendo casada (ex: Result<Int, String> -> Ok(v): Int).
-          const armSubst = this.genericSubst(
-            eDecl,
-            matchValueType.kind === "Enum" ? matchValueType.genericArgs : [],
-          );
-          const armEnv = new TypeEnvironment(env);
-          for (let i = 0; i < arm.binders.length; i++) {
-            armEnv.define(arm.binders[i], this.resolveTypeNode(payloadTypes[i], armSubst), false);
-          }
-
-          this.checkStmt(arm.body, armEnv);
-          matchedVariants.add(arm.variantName);
-        }
-
-        // Checagem de exhaustiveness
-        if (enumDeclMatch) {
-          for (const v of enumDeclMatch.variants) {
-            if (!matchedVariants.has(v.name)) {
-              throw new FlexError(
-                "E2003",
-                `match is not exhaustive, missing variant '${v.name}'`,
-                stmt.span,
-              );
-            }
-          }
-        }
+        this.checkMatch(stmt, env, false);
         break;
+    }
+  }
+
+  /**
+   * Checa um `match` (statement ou expressão — RFC-050).
+   *
+   * Quando `isExpression` é true, o match funciona como expressão: cada braço
+   * precisa produzir um valor (a última expressão do bloco) e todos os valores
+   * precisam ter o mesmo tipo.
+   *
+   * Retorna o tipo do valor do match (só preenchido quando `isExpression`).
+   */
+  private checkMatch(node: MatchStmt | MatchExpr, env: TypeEnvironment, isExpression: boolean): FlexType | undefined {
+    const matchValueType = this.checkExpr(node.value, env);
+    if (matchValueType.kind !== "Enum" && matchValueType.kind !== "Any") {
+      throw new FlexError(
+        "E2029",
+        `match expression must be an Enum, got ${this.typeToString(matchValueType)}`,
+        node.value.span ?? node.span,
+      );
+    }
+
+    const enumDeclMatch = matchValueType.kind === "Enum" ? this.enums.get(matchValueType.name) : undefined;
+    const coveredVariants = new Set<string>();
+    let hasWildcard = false;
+    const armValueTypes: FlexType[] = [];
+
+    for (const arm of node.arms) {
+      if (arm.pattern === "wildcard") {
+        // RFC-050 §3.1: `_` não tem binding (não há payload) nem variante.
+        hasWildcard = true;
+        const armEnv = new TypeEnvironment(env);
+        if (arm.guard) {
+          this.checkExpr(arm.guard, armEnv);
+        }
+        if (isExpression) {
+          armValueTypes.push(this.checkMatchArmExpression(arm, armEnv, node));
+        } else {
+          this.checkStmt(arm.body, armEnv);
+        }
+        continue;
+      }
+
+      const enumName = arm.enumName;
+      const variantName = arm.variantName;
+      if (enumName === undefined || variantName === undefined) {
+        throw new FlexError(
+          "E1001",
+          "SyntaxError: variant pattern requires enum and variant names",
+          arm.span ?? node.span,
+        );
+      }
+
+      if (enumDeclMatch && enumName !== enumDeclMatch.name) {
+        throw new FlexError(
+          "E2030",
+          `match arm is for enum '${enumName}', but matching on '${enumDeclMatch.name}'`,
+          arm.span ?? node.span,
+        );
+      }
+      const eDecl = this.enums.get(enumName);
+      if (!eDecl) throw new FlexError("E2027", `ReferenceError: Enum '${enumName}' not found`, arm.span ?? node.span);
+      const variant = eDecl.variants.find((v) => v.name === variantName);
+      if (!variant) throw new FlexError("E2014", `ReferenceError: Variant '${variantName}' not found`, arm.span ?? node.span);
+
+      const payloadTypes = variant.payload || [];
+      if (payloadTypes.length !== arm.binders.length) {
+        throw new FlexError(
+          "E2031",
+          `Match arm binds ${arm.binders.length} variables, but variant '${variantName}' has ${payloadTypes.length} fields`,
+          arm.span ?? node.span,
+        );
+      }
+
+      // Os binders recebem o payload já com T/E trocados pelos tipos concretos
+      // da instanciação sendo casada (ex: Result<Int, String> -> Ok(v): Int).
+      const armSubst = this.genericSubst(
+        eDecl,
+        matchValueType.kind === "Enum" ? matchValueType.genericArgs : [],
+      );
+      const armEnv = new TypeEnvironment(env);
+      for (let i = 0; i < arm.binders.length; i++) {
+        armEnv.define(arm.binders[i], this.resolveTypeNode(payloadTypes[i], armSubst), false);
+      }
+
+      // RFC-050 §3.2: o guard é avaliado depois do binding e tem os binders
+      // disponíveis na condição.
+      if (arm.guard) {
+        this.checkExpr(arm.guard, armEnv);
+      }
+
+      if (isExpression) {
+        armValueTypes.push(this.checkMatchArmExpression(arm, armEnv, node));
+      } else {
+        this.checkStmt(arm.body, armEnv);
+      }
+
+      // Guards não contam para exaustividade (RFC-050 §3.2).
+      if (!arm.guard) {
+        coveredVariants.add(variantName);
+      }
+    }
+
+    // Checagem de exaustividade (RFC-050 §3.1/§3.2)
+    if (enumDeclMatch) {
+      const variantNames = enumDeclMatch.variants.map((v) => v.name);
+      if (hasWildcard) {
+        // O wildcard precisa ser o último braço (o parser garante) e só é
+        // válido se ainda houver variante não coberta por braços sem guard.
+        if (coveredVariants.size >= variantNames.length) {
+          throw new FlexError(
+            "E2032",
+            "`_` is unreachable: the match is already exhaustive without the wildcard",
+            node.span,
+          );
+        }
+      } else {
+        const missing = variantNames.filter((v) => !coveredVariants.has(v));
+        if (missing.length > 0) {
+          // Guards não contam para exaustividade (RFC-050 §3.2): se algum
+          // braço tem guard, o match exige um wildcard `_`.
+          if (node.arms.some((a) => a.guard)) {
+            throw new FlexError(
+              "E2038",
+              "match requires a wildcard '_' arm: guards do not count for exhaustiveness",
+              node.span,
+            );
+          }
+          throw new FlexError(
+            "E2003",
+            `match is not exhaustive, missing variant '${missing[0]}'`,
+            node.span,
+          );
+        }
+      }
+    }
+
+    if (isExpression) {
+      if (armValueTypes.length === 0) {
+        throw new FlexError(
+          "E2034",
+          "match as expression requires at least one arm",
+          node.span,
+        );
+      }
+      for (let i = 1; i < armValueTypes.length; i++) {
+        if (armValueTypes[i]!.kind !== armValueTypes[0]!.kind) {
+          throw new FlexError(
+            "E2035",
+            `match arms must produce the same type: arm 0 produces ${this.typeToString(armValueTypes[0]!)} but arm ${i} produces ${this.typeToString(armValueTypes[i]!)}`,
+            node.span,
+          );
+        }
+      }
+      return armValueTypes[0]!;
+    }
+    return undefined;
+  }
+
+  /**
+   * Valida o corpo de um braço de um `match` usado como expressão (RFC-050 §3.3).
+   * O valor do braço é a última expressão do bloco; `return` dentro do braço é
+   * erro, porque retornaria da função envolvente, não do braço.
+   */
+  private checkMatchArmExpression(arm: MatchArm, armEnv: TypeEnvironment, node: MatchStmt | MatchExpr): FlexType {
+    this.assertMatchArmHasNoReturn(arm);
+    for (const s of arm.body.body) {
+      this.checkStmt(s, armEnv);
+    }
+    const last = arm.body.body[arm.body.body.length - 1];
+    if (!last || last.kind !== "ExpressionStatement") {
+      throw new FlexError(
+        "E2036",
+        "Match arm in an expression match must end with an expression (the arm's value)",
+        arm.span ?? node.span,
+      );
+    }
+    return this.checkExpr(last.expression, armEnv);
+  }
+
+  /**
+   * `return` dentro de um braço de `match` de expressão é rejeitado: ele
+   * interromperia a função envolvente, não o braço.
+   */
+  private assertMatchArmHasNoReturn(arm: MatchArm): void {
+    if (this.stmtContainsReturn(arm.body.body)) {
+      throw new FlexError(
+        "E2037",
+        "return is not allowed inside a match arm when the match is used as an expression (it would return from the enclosing function)",
+        arm.span ?? arm.body.span,
+      );
+    }
+  }
+
+  /** Percorre os statements procurando um `return`. */
+  private stmtContainsReturn(stmts: Stmt[]): boolean {
+    for (const stmt of stmts) {
+      if (this.stmtContainsReturnStmt(stmt)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private stmtContainsReturnStmt(stmt: Stmt): boolean {
+    switch (stmt.kind) {
+      case "ReturnStmt":
+        return true;
+      case "BlockStmt":
+        return this.stmtContainsReturn(stmt.body);
+      case "IfStmt": {
+        if (this.stmtContainsReturn(stmt.consequent.body)) {
+          return true;
+        }
+        if (stmt.alternate) {
+          if (stmt.alternate.kind === "BlockStmt") {
+            if (this.stmtContainsReturn(stmt.alternate.body)) {
+              return true;
+            }
+          } else if (this.stmtContainsReturnStmt(stmt.alternate)) {
+            return true;
+          }
+        }
+        return false;
+      }
+      case "WhileStmt":
+        return this.stmtContainsReturn(stmt.body.body);
+      case "MatchStmt":
+        for (const s of stmt.arms) {
+          if (this.stmtContainsReturn(s.body.body)) {
+            return true;
+          }
+        }
+        return false;
+      case "ScopeStmt":
+        return this.stmtContainsReturn(stmt.body.body);
+      default:
+        return false;
     }
   }
 
@@ -1869,6 +2050,20 @@ export class TypeChecker {
           );
         }
         return { kind: "Array", elementType: { kind: "Int" } };
+      }
+
+      case "MatchExpr": {
+        // RFC-050 §3.3: `match` como expressão. O tipo do match é o tipo
+        // uniforme produzido pelos braços.
+        const matchType = this.checkMatch(expr, env, true);
+        if (!matchType) {
+          throw new FlexError(
+            "E2034",
+            "match as expression requires at least one arm",
+            expr.span,
+          );
+        }
+        return matchType;
       }
 
       default:

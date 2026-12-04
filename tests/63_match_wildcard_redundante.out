@@ -1,0 +1,6 @@
+error[E2032]: `_` is unreachable: the match is already exhaustive without the wildcard
+ --> tests/63_match_wildcard_redundante.flex:8:5
+  |
+8 |     match s {
+  |     ^^^^^^^^^
+  |

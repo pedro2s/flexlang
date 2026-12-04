@@ -1,0 +1,6 @@
+error[E2038]: match requires a wildcard '_' arm: guards do not count for exhaustiveness
+ --> tests/65_match_somente_guards.flex:8:5
+  |
+8 |     match t {
+  |     ^^^^^^^^^
+  |
