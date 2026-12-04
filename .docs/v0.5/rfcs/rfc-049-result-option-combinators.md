@@ -1,6 +1,6 @@
 # RFC-049 — Combinadores de `Result` e `Option` (API Funcional)
 
-> **Status:** Draft · **Prioridade:** P0 — bloqueante · **Depende de:** RFC-047 (generics), RFC-021 (closures)
+> **Status:** IMPLEMENTADO · **Prioridade:** P0 — bloqueante · **Depende de:** RFC-047 (generics), RFC-021 (closures)
 > **Toca:** `src/stdlib.ts`, `src/checker.ts`, `src/interpreter.ts`, `src/transpiler.ts`
 > **Corrige:** vazamento de erro interno do compilador (viola RFC-014)
 
@@ -146,11 +146,11 @@ Combinadores que não introduzem tipo novo (`unwrap_or`, `is_ok`, `expect`) cont
 
 ## 8. Critério de Aceite
 
-- [ ] Todos os combinadores das §3.1/§3.2 disponíveis e com paridade Node/Go.
-- [ ] `unwrap()` não existe; `expect(msg)` exige mensagem.
-- [ ] Método inexistente em tipo embutido produz diagnóstico com span, jamais erro interno.
-- [ ] `_or_else` é preguiçoso; demais combinadores são estritos.
-- [ ] Encadeamento do §3.3 compila e roda idêntico nos dois modos.
+- [x] Todos os combinadores das §3.1/§3.2 disponíveis e com paridade Node/Go.
+- [x] `unwrap()` não existe; `expect(msg)` exige mensagem.
+- [x] Método inexistente em tipo embutido produz diagnóstico com span, jamais erro interno.
+- [x] `_or_else` é preguiçoso; demais combinadores são estritos.
+- [x] Encadeamento do §3.3 compila e roda idêntico nos dois modos.
 
 ---
 

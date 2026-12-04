@@ -1,0 +1,6 @@
+error[E2009]: Option.unwrap_or expects Int, got String
+ --> tests/62_unwrap_or_type_error.flex:3:38
+  |
+3 | let padrao: String = valor.unwrap_or("x");
+  |                                      ^^^
+  |

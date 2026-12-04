@@ -1051,7 +1051,8 @@ export class Parser {
     while (
       this.current().type === TokenType.Dot ||
       this.current().type === TokenType.LBracket ||
-      this.current().type === TokenType.Question
+      this.current().type === TokenType.Question ||
+      this.current().type === TokenType.LParen
     ) {
       if (this.current().type === TokenType.Question) {
         const qToken = this.consume(TokenType.Question);
@@ -1081,6 +1082,18 @@ export class Parser {
           object,
           index,
           span: this.combineSpans(object.span, rbSpan),
+        };
+      } else if (this.current().type === TokenType.LParen) {
+        // Encadeamento após `?`: `expr?.ok_or(e)?` (RFC-049 §3.3).
+        this.consume(TokenType.LParen);
+        const args = this.parseArguments();
+        const rParen = this.consume(TokenType.RParen);
+        const rpSpan = this.spanFrom(rParen, rParen);
+        object = {
+          kind: "CallExpr",
+          caller: object,
+          args,
+          span: this.combineSpans(object.span, rpSpan),
         };
       }
     }

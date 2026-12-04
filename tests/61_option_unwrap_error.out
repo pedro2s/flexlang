@@ -1,0 +1,7 @@
+error[E2048]: Method 'unwrap' does not exist on Option<Int>
+ --> tests/61_option_unwrap_error.flex:3:7
+  |
+3 | print(valor.unwrap());
+  |       ^^^^^^^^^^^^
+  |
+help: use `expect(msg)` to abort with a message, or `unwrap_or(v)` / `unwrap_or_else(f)` for a default value

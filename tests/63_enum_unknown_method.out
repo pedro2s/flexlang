@@ -1,0 +1,6 @@
+error[E2048]: Method 'qualquer' not found on Status
+ --> tests/63_enum_unknown_method.flex:8:7
+  |
+8 | print(status.qualquer());
+  |       ^^^^^^^^^^^^^^^
+  |

@@ -12,6 +12,8 @@ import { registry } from "./modules/registry";
 import { NATIVE_TAG, isNativeObject, modulePath, nativeMethod } from "./modules/types";
 import { type ModuleGraph, isLocalModule } from "./loader";
 import { TypeChecker, type TypeMap } from "./checker";
+import { FlexError } from "./diagnostics";
+import type { EnumVariantValue } from "./stdlib";
 
 class Environment {
   private variables: Map<string, any> = new Map();
@@ -169,6 +171,146 @@ export class Interpreter {
       throw e; // Se for um erro real, lança adiante!
     }
     return null; // Caso a função não tenha return
+  }
+
+  private isEnumVariant(value: unknown): value is EnumVariantValue {
+    return (
+      typeof value === "object" &&
+      value !== null &&
+      (value as any).kind === "EnumVariant"
+    );
+  }
+
+  /**
+   * Executa um combinador de `Result`/`Option` (RFC-049). Devolve o valor já
+   * pronto, para o `CallExpr` não cair nos ramos genéricos de método.
+   *
+   * Avaliação: os combinadores comuns são estritos quanto ao argumento (a
+   * expressão do fallback é avaliada mesmo quando há valor), mas `map`,
+   * `map_err`, `and_then`, `filter` e `unwrap_or_else` só **chamam** a closure
+   * quando o caminho correspondente existe — a diferença observável da §4.
+   */
+  private async callEnumMethod(
+    value: EnumVariantValue,
+    expr: Extract<Expr, { kind: "CallExpr" }>,
+    env: Environment,
+  ): Promise<any> {
+    const property = expr.caller.kind === "MemberExpr" ? expr.caller.property : "";
+    const span = expr.caller.span ?? expr.span;
+    const evaluateArgs = async (): Promise<any[]> => {
+      const evaluated: any[] = [];
+      for (const arg of expr.args) {
+        evaluated.push(await this.evaluateExpr(arg, env));
+      }
+      return evaluated;
+    };
+    const isResult = value.enumName === "Result";
+    const isOption = value.enumName === "Option";
+    const success = isResult
+      ? value.variantName === "Ok"
+      : isOption
+        ? value.variantName === "Some"
+        : false;
+    const payload = value.payload[0];
+
+    if (property === "unwrap") {
+      throw new FlexError(
+        "E2048",
+        `Method 'unwrap' does not exist on ${value.enumName}`,
+        span,
+        "use `expect(msg)` to abort with a message, or `unwrap_or(v)` / `unwrap_or_else(f)` for a default value",
+      );
+    }
+
+    if (isResult) {
+      switch (property) {
+        case "is_ok":
+          return success;
+        case "is_err":
+          return !success;
+        case "map": {
+          const [fn] = await evaluateArgs();
+          if (!success) return value;
+          return resultOk(await this.callFunction(fn, [payload]));
+        }
+        case "map_err": {
+          const [fn] = await evaluateArgs();
+          if (success) return value;
+          return resultErr(await this.callFunction(fn, [payload]));
+        }
+        case "and_then": {
+          const [fn] = await evaluateArgs();
+          if (!success) return value;
+          return await this.callFunction(fn, [payload]);
+        }
+        case "unwrap_or": {
+          const [fallback] = await evaluateArgs();
+          return success ? payload : fallback;
+        }
+        case "unwrap_or_else": {
+          const [fn] = await evaluateArgs();
+          return success ? payload : await this.callFunction(fn, [payload]);
+        }
+        case "ok":
+          return success ? optionSome(payload) : optionNone();
+        case "expect": {
+          const [message] = await evaluateArgs();
+          if (success) return payload;
+          throw new FlexError(
+            "E2050",
+            `${message}: ${String(payload)}`,
+            span,
+          );
+        }
+      }
+    }
+
+    if (isOption) {
+      switch (property) {
+        case "is_some":
+          return success;
+        case "is_none":
+          return !success;
+        case "map": {
+          const [fn] = await evaluateArgs();
+          if (!success) return value;
+          return optionSome(await this.callFunction(fn, [payload]));
+        }
+        case "and_then": {
+          const [fn] = await evaluateArgs();
+          if (!success) return value;
+          return await this.callFunction(fn, [payload]);
+        }
+        case "filter": {
+          const [fn] = await evaluateArgs();
+          if (!success) return value;
+          return (await this.callFunction(fn, [payload])) ? value : optionNone();
+        }
+        case "unwrap_or": {
+          const [fallback] = await evaluateArgs();
+          return success ? payload : fallback;
+        }
+        case "unwrap_or_else": {
+          const [fn] = await evaluateArgs();
+          return success ? payload : await this.callFunction(fn, []);
+        }
+        case "ok_or": {
+          const [error] = await evaluateArgs();
+          return success ? resultOk(payload) : resultErr(error);
+        }
+        case "expect": {
+          const [message] = await evaluateArgs();
+          if (success) return payload;
+          throw new FlexError("E2050", String(message), span);
+        }
+      }
+    }
+
+    throw new FlexError(
+      "E2048",
+      `Method '${property}' not found on ${value.enumName}`,
+      span,
+    );
   }
 
   private async evaluateStmt(stmt: Stmt, env: Environment): Promise<void> {
@@ -501,6 +643,12 @@ export class Interpreter {
 
           const objectInstanceCall = await this.evaluateExpr(expr.caller.object, env);
 
+          // Combinadores de Result/Option (RFC-049): o valor de enum é o mesmo
+          // shape `{ kind: "EnumVariant", ... }` que `?` e `match` já consomem.
+          if (this.isEnumVariant(objectInstanceCall)) {
+            return await this.callEnumMethod(objectInstanceCall, expr, env);
+          }
+
           if (isNativeObject(objectInstanceCall)) {
             const nativeFn = objectInstanceCall[expr.caller.property];
             if (typeof nativeFn !== "function") {
@@ -730,29 +878,33 @@ export class Interpreter {
           if (typeof objectInstanceCall === "object" && objectInstanceCall !== null && objectInstanceCall.kind === "EnumDeclaration") {
               // Pula o bloco if de método.
           } else {
-              if (typeof objectInstanceCall === "object" && objectInstanceCall !== null && objectInstanceCall.kind === "EnumVariant") {
-                  const nativeMethod = (objectInstanceCall as any)[(expr.caller as any).property];
-                  if (typeof nativeMethod === "function") {
-                      const args = [];
-                      for (const arg of expr.args) {
-                           args.push(await this.evaluateExpr(arg, env));
-                      }
-                      return await nativeMethod.apply(objectInstanceCall, args);
-                  }
-              }
               if (!(objectInstanceCall instanceof Map)) {
-                throw new Error("TypeError: Cannot call a method on a non-object.");
+                // Defesa em profundidade: um caminho que escape do checker ainda
+                // precisa virar diagnóstico, nunca "erro interno do compilador".
+                throw new FlexError(
+                  "E2048",
+                  `Method '${(expr.caller as any).property}' not found on value`,
+                  expr.caller.span ?? expr.span,
+                );
               }
 
               // Lógica original de chamada de método...
               const structName = objectInstanceCall.get("__structName");
               const methodMap = this.globalEnv.get(`impl_${structName}`);
               if (!methodMap) {
-                throw new Error(`TypeError: No impl block found for ${structName}`);
+                throw new FlexError(
+                  "E2048",
+                  `No impl block found for '${structName}'`,
+                  expr.caller.span ?? expr.span,
+                );
               }
               const methodFunc = methodMap.find((m: any) => m.declaration.name === (expr.caller as any).property);
               if (!methodFunc) {
-                throw new Error(`TypeError: Method '${(expr.caller as any).property}' not found`);
+                throw new FlexError(
+                  "E2048",
+                  `Method '${(expr.caller as any).property}' not found on '${structName}'`,
+                  expr.caller.span ?? expr.span,
+                );
               }
 
               const args: any[] = [];

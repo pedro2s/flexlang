@@ -248,6 +248,11 @@ export class GoTranspiler {
     }
 
     if (this.usedBuiltins.size > 0) {
+      // Os combinadores de um embutido podem devolver o outro (`Result.ok()` →
+      // `Option`, `Option.ok_or(...)` → `Result`), então as duas definições
+      // entram juntas quando qualquer uma é referenciada.
+      this.usedBuiltins.add("Result");
+      this.usedBuiltins.add("Option");
       lines.push("// --- FlexLang stdlib: Result / Option ---");
       for (const builtin of builtinEnums()) {
         if (!this.usedBuiltins.has(builtin.name)) continue;
@@ -694,19 +699,27 @@ export class GoTranspiler {
     // Go serve a todas as instanciações, e a asserção acontece na extração.
     const typeParams = new Set(decl.typeParams ?? []);
 
-    this.emitLine(`type ${enumName} interface{ ${marker}(); unwrap() any }`);
+    // Result/Option declaram também os combinadores que não introduzem um novo
+    // parâmetro de tipo (RFC-049 §6). Os genéricos (map/and_then/ok_or/...)
+    // ficam como funções livres, porque Go não aceita método genérico.
+    const combinators =
+      decl.name === "Result"
+        ? "; is_ok() bool; is_err() bool; unwrap_or(any) any; unwrap_or_else(func(any) any) any; ok() Option; expect(string) any"
+        : decl.name === "Option"
+          ? "; is_some() bool; is_none() bool; unwrap_or(any) any; unwrap_or_else(func() any) any; filter(func(any) bool) Option; expect(string) any"
+          : "";
+
+    this.emitLine(`type ${enumName} interface{ ${marker}()${combinators} }`);
     this.emitLine("");
 
     for (const variant of decl.variants) {
       const typeName = this.variantTypeName(decl.name, variant.name);
       const value = this.variantValueName(decl.name, variant.name);
       const payload = variant.payload ?? [];
-      const isSuccess = variant === decl.variants[0];
 
       if (payload.length === 0) {
         this.emitLine(`type ${typeName} struct{}`);
         this.emitLine(`func (${typeName}) ${marker}() {}`);
-        this.emitLine(`func (${typeName}) unwrap() any { panic("Cannot unwrap unit variant") }`);
         this.emitLine(`var ${value} ${enumName} = ${typeName}{}`);
       } else {
         const fields = payload
@@ -718,15 +731,136 @@ export class GoTranspiler {
         const init = payload.map((_, i) => `Field${i}: f${i}`).join(", ");
         this.emitLine(`type ${typeName} struct{ ${fields} }`);
         this.emitLine(`func (${typeName}) ${marker}() {}`);
-        if (isSuccess) {
-            this.emitLine(`func (s ${typeName}) unwrap() any { return s.Field0 }`);
-        } else {
-            this.emitLine(`func (s ${typeName}) unwrap() any { panic(s.Field0) }`);
-        }
         this.emitLine(`func ${value}_new(${params}) ${enumName} { return ${typeName}{${init}} }`);
       }
       this.emitLine("");
     }
+
+    if (decl.name === "Result") {
+      this.emitResultCombinators();
+    } else if (decl.name === "Option") {
+      this.emitOptionCombinators();
+    }
+  }
+
+  /**
+   * Métodos e funções livres dos combinadores de `Result` (RFC-049 §6).
+   * Os dois embutidos são emitidos juntos porque `Result.ok()` devolve `Option`
+   * e `Option.ok_or(...)` devolve `Result`.
+   */
+  private emitResultCombinators(): void {
+    this.usedBuiltins.add("Result");
+    this.usedBuiltins.add("Option");
+    const ok = this.variantTypeName("Result", "Ok");
+    const err = this.variantTypeName("Result", "Err");
+
+    this.emitLine(`func (s ${ok}) is_ok() bool { return true }`);
+    this.emitLine(`func (s ${err}) is_ok() bool { return false }`);
+    this.emitLine(`func (s ${ok}) is_err() bool { return false }`);
+    this.emitLine(`func (s ${err}) is_err() bool { return true }`);
+    this.emitLine(`func (s ${ok}) unwrap_or(_ any) any { return s.Field0 }`);
+    this.emitLine(`func (s ${err}) unwrap_or(d any) any { return d }`);
+    this.emitLine(`func (s ${ok}) unwrap_or_else(_ func(any) any) any { return s.Field0 }`);
+    this.emitLine(`func (s ${err}) unwrap_or_else(f func(any) any) any { return f(s.Field0) }`);
+    this.emitLine(`func (s ${ok}) ok() Option { return Option_Some_new(s.Field0) }`);
+    this.emitLine(`func (s ${err}) ok() Option { return Option_None }`);
+    this.emitLine(`func (s ${ok}) expect(_ string) any { return s.Field0 }`);
+    this.emitLine(`func (s ${err}) expect(msg string) any { panic(fmt.Sprint(msg, ": ", s.Field0)) }`);
+    this.emitLine("");
+
+    this.emitLine(`func Result_map[T, U any](r Result, f func(T) U) Result {`);
+    this.emitLine(`	switch v := r.(type) {`);
+    this.emitLine(`	case ${ok}:`);
+    this.emitLine(`		return Result_Ok_new(f(v.Field0.(T)))`);
+    this.emitLine(`	case ${err}:`);
+    this.emitLine(`		return v`);
+    this.emitLine(`	default:`);
+    this.emitLine(`		panic("unreachable: Result_map")`);
+    this.emitLine(`	}`);
+    this.emitLine(`}`);
+    this.emitLine("");
+
+    this.emitLine(`func Result_map_err[E, F any](r Result, f func(E) F) Result {`);
+    this.emitLine(`	switch v := r.(type) {`);
+    this.emitLine(`	case ${ok}:`);
+    this.emitLine(`		return v`);
+    this.emitLine(`	case ${err}:`);
+    this.emitLine(`		return Result_Err_new(f(v.Field0.(E)))`);
+    this.emitLine(`	default:`);
+    this.emitLine(`		panic("unreachable: Result_map_err")`);
+    this.emitLine(`	}`);
+    this.emitLine(`}`);
+    this.emitLine("");
+
+    this.emitLine(`func Result_and_then[T any](r Result, f func(T) Result) Result {`);
+    this.emitLine(`	switch v := r.(type) {`);
+    this.emitLine(`	case ${ok}:`);
+    this.emitLine(`		return f(v.Field0.(T))`);
+    this.emitLine(`	case ${err}:`);
+    this.emitLine(`		return v`);
+    this.emitLine(`	default:`);
+    this.emitLine(`		panic("unreachable: Result_and_then")`);
+    this.emitLine(`	}`);
+    this.emitLine(`}`);
+    this.emitLine("");
+  }
+
+  /** Métodos e funções livres dos combinadores de `Option` (RFC-049 §6). */
+  private emitOptionCombinators(): void {
+    this.usedBuiltins.add("Result");
+    this.usedBuiltins.add("Option");
+    const some = this.variantTypeName("Option", "Some");
+    const none = this.variantTypeName("Option", "None");
+
+    this.emitLine(`func (s ${some}) is_some() bool { return true }`);
+    this.emitLine(`func (s ${none}) is_some() bool { return false }`);
+    this.emitLine(`func (s ${some}) is_none() bool { return false }`);
+    this.emitLine(`func (s ${none}) is_none() bool { return true }`);
+    this.emitLine(`func (s ${some}) unwrap_or(_ any) any { return s.Field0 }`);
+    this.emitLine(`func (s ${none}) unwrap_or(d any) any { return d }`);
+    this.emitLine(`func (s ${some}) unwrap_or_else(_ func() any) any { return s.Field0 }`);
+    this.emitLine(`func (s ${none}) unwrap_or_else(f func() any) any { return f() }`);
+    this.emitLine(`func (s ${some}) filter(f func(any) bool) Option { if f(s.Field0) { return Option_Some_new(s.Field0) }; return Option_None }`);
+    this.emitLine(`func (s ${none}) filter(_ func(any) bool) Option { return Option_None }`);
+    this.emitLine(`func (s ${some}) expect(_ string) any { return s.Field0 }`);
+    this.emitLine(`func (s ${none}) expect(msg string) any { panic(msg) }`);
+    this.emitLine("");
+
+    this.emitLine(`func Option_map[T, U any](o Option, f func(T) U) Option {`);
+    this.emitLine(`	switch v := o.(type) {`);
+    this.emitLine(`	case ${some}:`);
+    this.emitLine(`		return Option_Some_new(f(v.Field0.(T)))`);
+    this.emitLine(`	case ${none}:`);
+    this.emitLine(`		return v`);
+    this.emitLine(`	default:`);
+    this.emitLine(`		panic("unreachable: Option_map")`);
+    this.emitLine(`	}`);
+    this.emitLine(`}`);
+    this.emitLine("");
+
+    this.emitLine(`func Option_and_then[T any](o Option, f func(T) Option) Option {`);
+    this.emitLine(`	switch v := o.(type) {`);
+    this.emitLine(`	case ${some}:`);
+    this.emitLine(`		return f(v.Field0.(T))`);
+    this.emitLine(`	case ${none}:`);
+    this.emitLine(`		return v`);
+    this.emitLine(`	default:`);
+    this.emitLine(`		panic("unreachable: Option_and_then")`);
+    this.emitLine(`	}`);
+    this.emitLine(`}`);
+    this.emitLine("");
+
+    this.emitLine(`func Option_ok_or[E any](o Option, err E) Result {`);
+    this.emitLine(`	switch v := o.(type) {`);
+    this.emitLine(`	case ${some}:`);
+    this.emitLine(`		return Result_Ok_new(v.Field0)`);
+    this.emitLine(`	case ${none}:`);
+    this.emitLine(`		return Result_Err_new(err)`);
+    this.emitLine(`	default:`);
+    this.emitLine(`		panic("unreachable: Option_ok_or")`);
+    this.emitLine(`	}`);
+    this.emitLine(`}`);
+    this.emitLine("");
   }
 
   /**
@@ -1160,6 +1294,12 @@ export class GoTranspiler {
           return `${this.transpileExpr(member.object)}.${member.property}(${args})`;
         }
       }
+
+      // Combinadores de Result/Option (RFC-049 §6): nomes livres para os que
+      // introduzem parâmetro de tipo; métodos para os demais.
+      if (objType?.kind === "Enum" && (objType.name === "Result" || objType.name === "Option")) {
+        return this.transpileBuiltinCombinator(member, expr, objType);
+      }
     }
 
       if (expr.caller.kind === "Identifier") {
@@ -1178,24 +1318,81 @@ export class GoTranspiler {
       }
 
       const args = expr.args.map((a) => this.transpileExpr(a)).join(", ");
-      // `unwrap()`/`expect()` são declarados na interface do enum como
-      // `unwrap() any` — uma interface Go não pode ter retorno por variante.
-      // Sem a asserção, o valor chega como `any` e não compila ao ser passado
-      // adiante para um parâmetro tipado. O tipo concreto vem do checker.
-      if (expr.caller.kind === "MemberExpr") {
-        const prop = expr.caller.property;
-        if (prop === "unwrap" || prop === "expect") {
-          const resolved = this.types.get(expr);
-          if (resolved && resolved.kind !== "Any" && resolved.kind !== "Void") {
-            const goT = this.goType(resolved);
-            if (goT && goT !== "any") {
-              return `${this.transpileExpr(expr.caller)}(${args}).(${goT})`;
-            }
-          }
-        }
-      }
-
       return `${this.transpileExpr(expr.caller)}(${args})`;
+  }
+
+  /**
+   * Traduz uma chamada de combinador embutido para o Go. As variantes genéricas
+   * viram funções livres (`Result_map`, `Option_and_then`, ...) porque Go não
+   * aceita parâmetro de tipo em método; as demais continuam métodos da
+   * interface. As closures que o método recebe como `func(any)` são adaptadas,
+   * preservando o tipo concreto que o checker inferiu para o parâmetro.
+   */
+  private transpileBuiltinCombinator(
+    member: Extract<Expr, { kind: "MemberExpr" }>,
+    expr: Extract<Expr, { kind: "CallExpr" }>,
+    objType: Extract<FlexType, { kind: "Enum" }>,
+  ): string {
+    this.usedBuiltins.add("Result");
+    this.usedBuiltins.add("Option");
+    const obj = this.transpileExpr(member.object);
+    const prop = member.property;
+    const payloadType = objType.genericArgs[0] ?? ({ kind: "Any" } as FlexType);
+    const errorType = objType.genericArgs[1] ?? ({ kind: "Any" } as FlexType);
+    const arg = (index: number): string => this.transpileExpr(expr.args[index]!);
+
+    switch (prop) {
+      case "is_some":
+      case "is_none":
+      case "is_ok":
+      case "is_err":
+        return `${obj}.${prop}()`;
+      case "map":
+        return `${objType.name}_map(${obj}, ${arg(0)})`;
+      case "map_err":
+        return `Result_map_err(${obj}, ${arg(0)})`;
+      case "and_then":
+        return `${objType.name}_and_then(${obj}, ${arg(0)})`;
+      case "ok_or":
+        return `Option_ok_or(${obj}, ${arg(0)})`;
+      case "filter":
+        return `${obj}.filter(${this.adaptClosureArg(expr.args[0]!, payloadType, "bool")})`;
+      case "unwrap_or":
+        return this.assertGoType(`${obj}.unwrap_or(${arg(0)})`, payloadType);
+      case "unwrap_or_else": {
+        const adapted =
+          objType.name === "Result"
+            ? this.adaptClosureArg(expr.args[0]!, errorType, "any")
+            : this.adaptClosureWithoutArg(expr.args[0]!, "any");
+        return this.assertGoType(`${obj}.unwrap_or_else(${adapted})`, payloadType);
+      }
+      case "ok":
+        return `${obj}.ok()`;
+      case "expect":
+        return this.assertGoType(`${obj}.expect(${arg(0)})`, payloadType);
+      default:
+        return `${obj}.${prop}(${expr.args.map((a) => this.transpileExpr(a)).join(", ")})`;
+    }
+  }
+
+  /** Adapta uma closure `func(T) R` para o `func(any) R` esperado pelo método. */
+  private adaptClosureArg(argExpr: Expr, payloadType: FlexType, returnGoType: string): string {
+    const fn = this.transpileExpr(argExpr);
+    const goPayload = this.goType(payloadType);
+    const cast = goPayload && goPayload !== "any" ? `.(${goPayload})` : "";
+    return `func(__x any) ${returnGoType} { return (${fn})(__x${cast}) }`;
+  }
+
+  /** Adapta uma closure `func() R` para o `func() R` esperado pelo método. */
+  private adaptClosureWithoutArg(argExpr: Expr, returnGoType: string): string {
+    const fn = this.transpileExpr(argExpr);
+    return `func() ${returnGoType} { return (${fn})() }`;
+  }
+
+  /** O método devolve `any` na interface; recupera o tipo concreto do checker. */
+  private assertGoType(code: string, type: FlexType): string {
+    const goType = this.goType(type);
+    return goType && goType !== "any" ? `${code}.(${goType})` : code;
   }
 
   /**

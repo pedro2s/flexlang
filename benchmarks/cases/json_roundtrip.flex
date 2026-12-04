@@ -10,8 +10,8 @@ func main() {
     };
     let mut i = 0;
     while i < 1000 {
-        let serialized = json.stringify(data).unwrap();
-        let parsed = json.parse(serialized).unwrap();
+        let serialized = json.stringify(data).expect("valor ausente");
+        let parsed = json.parse(serialized).expect("valor ausente");
         i = i + 1;
     }
     print("ok");

@@ -1572,6 +1572,13 @@ export class TypeChecker {
                 );
             }
           }
+          // Combinadores de Result/Option e diagnóstico de método inexistente em
+          // enum (RFC-049). O checker é a primeira linha de defesa: um método
+          // desconhecido nunca pode escapar como `Any` para o codegen, e o
+          // `unwrap()` removido precisa de uma sugestão explícita.
+          if (callerType.kind === "Enum") {
+            return this.checkEnumMethodCall(callerType, caller.property, expr, env);
+          }
           if (callerType.kind === "Struct" && callerType.name === "Channel") {
             if (caller.property === "send") {
               if (expr.args.length !== 1)
@@ -1665,28 +1672,6 @@ export class TypeChecker {
             return method.returnType
               ? this.resolveTypeNode(method.returnType, subst)
               : { kind: "Void" };
-          }
-        }
-
-        // `.unwrap()` / `.expect(msg)` em Result/Option devolvem o payload da
-        // variante de sucesso, com os genéricos já substituídos. Sem isto o tipo
-        // sai como `Any`, o que (a) desliga a checagem a jusante e (b) faz o Go
-        // receber `any` onde precisa de tipo concreto.
-        if (expr.caller.kind === "MemberExpr") {
-          const prop = expr.caller.property;
-          if (prop === "unwrap" || prop === "expect") {
-            const recvType = this.checkExpr(expr.caller.object, env);
-            if (recvType.kind === "Enum") {
-              const decl = this.enums.get(recvType.name);
-              if (decl) {
-                const success = successVariant(decl);
-                const payload = success?.payload?.[0];
-                if (payload) {
-                  for (const arg of expr.args) this.checkExpr(arg, env);
-                  return this.resolveTypeNode(payload, this.genericSubst(decl, recvType.genericArgs));
-                }
-              }
-            }
           }
         }
 
@@ -1921,6 +1906,285 @@ export class TypeChecker {
   private declTypeParamNames(decl: { typeParameters?: TypeParameter[]; typeParams?: string[] }): string[] {
     if (decl.typeParameters && decl.typeParameters.length > 0) return decl.typeParameters.map((p) => p.name);
     return decl.typeParams ?? [];
+  }
+
+  /**
+   * Resolve um método chamado sobre um enum (RFC-049).
+   *
+   * Result/Option têm os combinadores funcionais declarados aqui, com a
+   * assinatura da RFC. Enums de usuário não têm métodos hoje: qualquer chamada
+   * é erro com span — nunca `Any`, que faria o defeito chegar ao codegen como
+   * "erro interno do compilador".
+   */
+  private checkEnumMethodCall(
+    receiver: { kind: "Enum"; name: string; genericArgs: FlexType[] },
+    property: string,
+    expr: Extract<Expr, { kind: "CallExpr" }>,
+    env: TypeEnvironment,
+  ): FlexType {
+    const span = expr.caller.kind === "MemberExpr" ? expr.caller.span ?? expr.span : expr.span;
+    const arity = (expected: number): void => {
+      if (expr.args.length !== expected) {
+        throw new FlexError(
+          "E2012",
+          `${receiver.name}.${property} expects ${expected} argument${expected === 1 ? "" : "s"}, got ${expr.args.length}`,
+          span,
+        );
+      }
+    };
+    const payloadType = receiver.genericArgs[0] ?? ({ kind: "Any" } as FlexType);
+
+    if (property === "unwrap") {
+      throw new FlexError(
+        "E2048",
+        `Method 'unwrap' does not exist on ${this.typeToString(receiver)}`,
+        span,
+        "use `expect(msg)` to abort with a message, or `unwrap_or(v)` / `unwrap_or_else(f)` for a default value",
+      );
+    }
+
+    if (receiver.name === "Option") {
+      switch (property) {
+        case "is_some":
+        case "is_none": {
+          arity(0);
+          return { kind: "Bool" };
+        }
+        case "map": {
+          arity(1);
+          const transformed = this.checkHigherOrderArg(expr.args[0]!, payloadType, env);
+          return {
+            kind: "Enum",
+            name: "Option",
+            genericArgs: [transformed ?? ({ kind: "Any" } as FlexType)],
+          };
+        }
+        case "and_then": {
+          arity(1);
+          const chained = this.checkHigherOrderArg(expr.args[0]!, payloadType, env);
+          let nextType: FlexType = { kind: "Any" };
+          if (chained.kind === "Enum") {
+            if (chained.name !== "Option") {
+              throw new FlexError(
+                "E2009",
+                `Option.and_then callback must return Option<U>, got ${this.typeToString(chained)}`,
+                expr.args[0]!.span ?? span,
+              );
+            }
+            nextType = chained.genericArgs[0] ?? ({ kind: "Any" } as FlexType);
+          }
+          return { kind: "Enum", name: "Option", genericArgs: [nextType] };
+        }
+        case "filter": {
+          arity(1);
+          const predicate = this.checkHigherOrderArg(expr.args[0]!, payloadType, env);
+          if (predicate.kind !== "Any" && predicate.kind !== "Bool") {
+            throw new FlexError(
+              "E2009",
+              `Option.filter callback must return Bool, got ${this.typeToString(predicate)}`,
+              expr.args[0]!.span ?? span,
+            );
+          }
+          return receiver;
+        }
+        case "unwrap_or": {
+          arity(1);
+          const fallback = this.checkExpr(expr.args[0]!, env, payloadType);
+          if (!this.isTypeAssignable(payloadType, fallback)) {
+            throw new FlexError(
+              "E2009",
+              `Option.unwrap_or expects ${this.typeToString(payloadType)}, got ${this.typeToString(fallback)}`,
+              expr.args[0]!.span ?? span,
+            );
+          }
+          return payloadType;
+        }
+        case "unwrap_or_else": {
+          arity(1);
+          const fallback = this.checkHigherOrderArg(expr.args[0]!, payloadType, env);
+          if (fallback.kind !== "Any" && !this.isTypeAssignable(payloadType, fallback)) {
+            throw new FlexError(
+              "E2009",
+              `Option.unwrap_or_else callback must return ${this.typeToString(payloadType)}, got ${this.typeToString(fallback)}`,
+              expr.args[0]!.span ?? span,
+            );
+          }
+          return payloadType;
+        }
+        case "ok_or": {
+          arity(1);
+          const errorType = this.checkExpr(expr.args[0]!, env);
+          return { kind: "Enum", name: "Result", genericArgs: [payloadType, errorType] };
+        }
+        case "expect": {
+          arity(1);
+          const message = this.checkExpr(expr.args[0]!, env);
+          if (!this.isTypeAssignable({ kind: "String" }, message)) {
+            throw new FlexError(
+              "E2009",
+              `Option.expect expects a String message, got ${this.typeToString(message)}`,
+              expr.args[0]!.span ?? span,
+            );
+          }
+          return payloadType;
+        }
+      }
+      throw this.unknownEnumMethod(receiver, property, span);
+    }
+
+    if (receiver.name === "Result") {
+      const errorType = receiver.genericArgs[1] ?? ({ kind: "Any" } as FlexType);
+      switch (property) {
+        case "is_ok":
+        case "is_err": {
+          arity(0);
+          return { kind: "Bool" };
+        }
+        case "map": {
+          arity(1);
+          const transformed = this.checkHigherOrderArg(expr.args[0]!, payloadType, env);
+          return {
+            kind: "Enum",
+            name: "Result",
+            genericArgs: [transformed ?? ({ kind: "Any" } as FlexType), errorType],
+          };
+        }
+        case "map_err": {
+          arity(1);
+          const translated = this.checkHigherOrderArg(expr.args[0]!, errorType, env);
+          return {
+            kind: "Enum",
+            name: "Result",
+            genericArgs: [payloadType, translated ?? ({ kind: "Any" } as FlexType)],
+          };
+        }
+        case "and_then": {
+          arity(1);
+          const chained = this.checkHigherOrderArg(expr.args[0]!, payloadType, env);
+          let nextType: FlexType = { kind: "Any" };
+          if (chained.kind === "Enum") {
+            if (chained.name !== "Result") {
+              throw new FlexError(
+                "E2009",
+                `Result.and_then callback must return Result<U, E>, got ${this.typeToString(chained)}`,
+                expr.args[0]!.span ?? span,
+              );
+            }
+            const chainedError = chained.genericArgs[1] ?? ({ kind: "Any" } as FlexType);
+            if (
+              errorType.kind !== "Any" &&
+              chainedError.kind !== "Any" &&
+              !this.isTypeAssignable(errorType, chainedError)
+            ) {
+              throw new FlexError(
+                "E2009",
+                `Result.and_then callback must keep error type ${this.typeToString(errorType)}, got ${this.typeToString(chainedError)}`,
+                expr.args[0]!.span ?? span,
+              );
+            }
+            nextType = chained.genericArgs[0] ?? ({ kind: "Any" } as FlexType);
+          }
+          return { kind: "Enum", name: "Result", genericArgs: [nextType, errorType] };
+        }
+        case "unwrap_or": {
+          arity(1);
+          const fallback = this.checkExpr(expr.args[0]!, env, payloadType);
+          if (!this.isTypeAssignable(payloadType, fallback)) {
+            throw new FlexError(
+              "E2009",
+              `Result.unwrap_or expects ${this.typeToString(payloadType)}, got ${this.typeToString(fallback)}`,
+              expr.args[0]!.span ?? span,
+            );
+          }
+          return payloadType;
+        }
+        case "unwrap_or_else": {
+          arity(1);
+          const fallback = this.checkHigherOrderArg(expr.args[0]!, errorType, env);
+          if (fallback.kind !== "Any" && !this.isTypeAssignable(payloadType, fallback)) {
+            throw new FlexError(
+              "E2009",
+              `Result.unwrap_or_else callback must return ${this.typeToString(payloadType)}, got ${this.typeToString(fallback)}`,
+              expr.args[0]!.span ?? span,
+            );
+          }
+          return payloadType;
+        }
+        case "ok": {
+          arity(0);
+          return { kind: "Enum", name: "Option", genericArgs: [payloadType] };
+        }
+        case "expect": {
+          arity(1);
+          const message = this.checkExpr(expr.args[0]!, env);
+          if (!this.isTypeAssignable({ kind: "String" }, message)) {
+            throw new FlexError(
+              "E2009",
+              `Result.expect expects a String message, got ${this.typeToString(message)}`,
+              expr.args[0]!.span ?? span,
+            );
+          }
+          return payloadType;
+        }
+      }
+      throw this.unknownEnumMethod(receiver, property, span);
+    }
+
+    throw this.unknownEnumMethod(receiver, property, span);
+  }
+
+  /** Sugestão por proximidade e erro acionável para método inexistente em enum. */
+  private unknownEnumMethod(
+    receiver: { kind: "Enum"; name: string; genericArgs: FlexType[] },
+    property: string,
+    span?: Span,
+  ): FlexError {
+    const candidates =
+      receiver.name === "Option"
+        ? ["is_some", "is_none", "map", "and_then", "filter", "unwrap_or", "unwrap_or_else", "ok_or", "expect"]
+        : receiver.name === "Result"
+          ? ["is_ok", "is_err", "map", "map_err", "and_then", "unwrap_or", "unwrap_or_else", "ok", "expect"]
+          : [];
+    const suggestion = this.closestName(property, candidates);
+    return new FlexError(
+      "E2048",
+      `Method '${property}' not found on ${this.typeToString(receiver)}`,
+      span,
+      suggestion ? `did you mean '${suggestion}'?` : undefined,
+    );
+  }
+
+  /** Menor distância de edição; só sugere quando o erro está perto do nome real. */
+  private closestName(name: string, candidates: string[]): string | undefined {
+    let best: string | undefined;
+    let bestDistance = Infinity;
+    for (const candidate of candidates) {
+      const distance = this.editDistance(name, candidate);
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        best = candidate;
+      }
+    }
+    const threshold = Math.max(1, Math.floor(name.length / 3));
+    return best !== undefined && bestDistance <= threshold ? best : undefined;
+  }
+
+  private editDistance(a: string, b: string): number {
+    const previous = Array.from({ length: b.length + 1 }, (_, i) => i);
+    for (let i = 1; i <= a.length; i++) {
+      let diagonal = previous[0]!;
+      previous[0] = i;
+      for (let j = 1; j <= b.length; j++) {
+        const above = previous[j]!;
+        previous[j] = Math.min(
+          previous[j]! + 1,
+          previous[j - 1]! + 1,
+          diagonal + (a[i - 1] === b[j - 1] ? 0 : 1),
+        );
+        diagonal = above;
+      }
+    }
+    return previous[b.length]!;
   }
 
   /** Mapa de substituição de uma struct genérica instanciada: `Box<Int>` → {T: Int}. */

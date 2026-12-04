@@ -38,7 +38,7 @@ server.post("/pix/pay", |req: Request, mut res: Response| {
     // 1. Cache Check
     let cached_opt = engine.check(idem_key)?;
     if (cached_opt.is_some()) {
-        let cached = cached_opt.unwrap();
+        let cached = cached_opt.expect("cache hit must have a value");
         res.status(cached.status).json(cached.body);
         return;
     }
