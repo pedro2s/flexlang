@@ -1611,13 +1611,25 @@ export class GoTranspiler {
       case "Enum":
         this.markBuiltinUse(type.name);
         return this.goIdent(type.name);
-      case "Struct":
+      case "Struct": {
         if (type.name === "Channel") {
           return `chan ${type.genericArgs[0] ? this.goType(type.genericArgs[0]) : "any"}`;
         }
-        if (this.structNames.has(type.name)) return `*${this.goIdent(type.name)}`;
-        if (this.nativeTypes.get(type.name)?.goPointer) return `*${type.name}`;
-        return type.name;
+        let base: string;
+        if (this.structNames.has(type.name)) {
+          base = `*${this.goIdent(type.name)}`;
+        } else if (this.nativeTypes.get(type.name)?.goPointer) {
+          base = `*${type.name}`;
+        } else {
+          base = type.name;
+        }
+        // Structs genéricas instanciadas (ex: Box<Int>) são referenciadas
+        // com os argumentos aplicados: Box[int].
+        if (type.genericArgs.length > 0) {
+          return `${base}[${type.genericArgs.map((a) => this.goType(a)).join(", ")}]`;
+        }
+        return base;
+      }
     }
   }
 

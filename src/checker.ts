@@ -2435,7 +2435,16 @@ export class TypeChecker {
       return this.isTypeAssignable(target.elementType, source.elementType);
     }
     if (target.kind === "Struct" && source.kind === "Struct") {
-      return target.name === source.name;
+      if (target.name !== source.name) return false;
+      // Instanciações precisam ser compatíveis: Box<Int> não aceita Box<String>.
+      const arity = Math.max(target.genericArgs.length, source.genericArgs.length);
+      for (let i = 0; i < arity; i++) {
+        const targetArg = target.genericArgs[i];
+        const sourceArg = source.genericArgs[i];
+        if (!targetArg || !sourceArg) continue;
+        if (!this.isTypeAssignable(targetArg, sourceArg)) return false;
+      }
+      return true;
     }
     if (target.kind === "Enum" && source.kind === "Enum") {
       if (target.name !== source.name) return false;

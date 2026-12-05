@@ -1,0 +1,6 @@
+error[E2035]: match arms must produce the same type: arm 0 produces B but arm 1 produces A
+ --> tests/74_match_expressao_enum_tipos_divergentes.flex:12:9
+   |
+12 | let v = match e {
+   |         ^^^^^^^^^
+   |
