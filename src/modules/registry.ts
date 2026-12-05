@@ -33,6 +33,15 @@ export class ModuleRegistry {
   get(path: string): NativeModule | undefined {
     return this.modules.get(path);
   }
+
+  /**
+   * Todos os módulos registrados. Usado pela análise de efeito (RFC-051 §3.2)
+   * para descobrir quais tipos nativos pertencem a módulos que fazem I/O sem
+   * duplicar a lista de módulos num segundo lugar.
+   */
+  all(): NativeModule[] {
+    return [...this.modules.values()];
+  }
 }
 
 /**
