@@ -22,6 +22,7 @@
     "prepublishOnly": "npm run build",
     "start": "tsx src/cli.ts",
     "test": "npx tsx tests/runner.ts",
+    "test:async-equiv": "FLEX_FORCE_ASYNC=1 npx tsx tests/runner.ts",
     "test:parity": "npx tsx tests/parity_runner.ts",
     "test:bench-gate": "npx tsx tests/benchmark_gate.ts",
     "test:http": "npx tsx tests/http_integration.ts",
