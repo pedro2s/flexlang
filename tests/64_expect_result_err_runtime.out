@@ -1,0 +1,6 @@
+error[E2050]: contexto: falhou
+ --> tests/64_expect_result_err_runtime.flex:4:7
+  |
+4 | print(r.expect("contexto"));
+  |       ^^^^^^^^
+  |

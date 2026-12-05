@@ -62,6 +62,7 @@ print(some.map(|x| { return x + 1; }).unwrap_or(-1));
 print(none.map(|x| { return x + 1; }).unwrap_or(-1));
 
 print(Option.Some(8).and_then(|x| { return metade(x); }).unwrap_or(-1));
+print(Option.Some(3).and_then(|x| { return metade(x); }).is_none());
 print(none.and_then(|x| { return metade(x); }).unwrap_or(-1));
 
 print(Option.Some(4).filter(|x| { return x > 2; }).unwrap_or(0));
