@@ -668,7 +668,11 @@ export class TypeChecker {
     for (const arm of node.arms) {
       if (arm.pattern === "wildcard") {
         // RFC-050 §3.1: `_` não tem binding (não há payload) nem variante.
-        hasWildcard = true;
+        // Um wildcard com guard não conta para exaustividade (mesmo critério
+        // dos variantes com guard): só o `_` sem guard satisfaz a cobertura.
+        if (!arm.guard) {
+          hasWildcard = true;
+        }
         const armEnv = new TypeEnvironment(env);
         if (arm.guard) {
           this.checkExpr(arm.guard, armEnv);
@@ -784,7 +788,9 @@ export class TypeChecker {
         );
       }
       for (let i = 1; i < armValueTypes.length; i++) {
-        if (armValueTypes[i]!.kind !== armValueTypes[0]!.kind) {
+        // Comparação completa do FlexType (kind, nomes de struct/enum e
+        // parâmetros genéricos/elementos), não só do `kind`.
+        if (!this.isTypeAssignable(armValueTypes[0]!, armValueTypes[i]!)) {
           throw new FlexError(
             "E2035",
             `match arms must produce the same type: arm 0 produces ${this.typeToString(armValueTypes[0]!)} but arm ${i} produces ${this.typeToString(armValueTypes[i]!)}`,
