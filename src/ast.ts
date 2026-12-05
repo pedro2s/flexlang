@@ -319,6 +319,12 @@ export interface FunctionDeclaration {
   returnType?: TypeNode | undefined;
   body: BlockStmt;
   attributes?: AttributeNode[];
+  /**
+   * Marcação de efeito da RFC-051 §3.2, preenchida pelo passe de análise
+   * (`effect_analysis.ts`) depois do checker. `false` garante que a função é
+   * puramente síncrona; ausente/`true` significa que pode suspender.
+   */
+  maySuspend?: boolean;
   span?: Span;
 }
 
@@ -499,6 +505,13 @@ export interface LambdaExpr {
   kind: "LambdaExpr";
   parameters: Parameter[];
   body: BlockStmt;
+  /**
+   * Marcação de efeito da RFC-051 §3.2. Uma lambda é uma função anônima: quando
+   * é passada como valor, o alvo da chamada deixa de ser resolvível
+   * estaticamente e a análise é conservadora — mas o corpo dela ainda pode
+   * rodar no caminho síncrono quando não suspende.
+   */
+  maySuspend?: boolean;
   span?: Span;
 }
 
