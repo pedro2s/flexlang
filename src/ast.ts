@@ -9,6 +9,7 @@ export enum TokenType {
   Scope = "SCOPE",
   Spawn = "SPAWN",
   Trait = "TRAIT",
+  Dyn = "DYN",
   Import = "IMPORT",
   From = "FROM",
   Print = "PRINT",
@@ -77,6 +78,18 @@ export interface Span {
   endColumn: number;
 }
 
+/**
+ * Endereço de slot de uma variável lexicalmente resolvida (RFC-051 §4).
+ *
+ * `depth` — quantos ambientes subir a partir do ambiente corrente até o
+ * ambiente que guarda o slot (0 = escopo atual);
+ * `slot` — índice do valor dentro do array de slots daquele ambiente.
+ */
+export interface SlotRef {
+  depth: number;
+  slot: number;
+}
+
 // --- Definição da AST (Discriminated Unions) ---
 
 export type Stmt =
@@ -120,7 +133,8 @@ export type Expr =
   | LambdaExpr
   | MapLiteral
   | RangeExpr
-  | CatchExpr;
+  | CatchExpr
+  | MatchExpr;
 
 export interface RangeExpr {
   kind: "RangeExpr";
@@ -146,7 +160,31 @@ export interface ExpressionStatement {
 export type TypeNode =
   | NamedTypeNode
   | GenericTypeNode
-  | ArrayTypeNode;
+  | ArrayTypeNode
+  | DynTypeNode;
+
+/**
+ * Objeto-trait: `dyn Shape`, `dyn Repository<Account>` (RFC-048 §3.1).
+ * O marcador `dyn` é obrigatório — sem ele `s: Shape` pareceria um tipo
+ * concreto, escondendo do leitor que o despacho é resolvido em runtime.
+ */
+export interface DynTypeNode {
+  kind: "DynTypeNode";
+  traitName: string;
+  typeArguments: TypeNode[];
+  span?: Span;
+}
+
+/**
+ * Parâmetro de tipo declarado por `struct Box<T>`, `func first<T>`, etc. (RFC-047).
+ * `bounds` lista os traits que o argumento concreto precisa implementar
+ * (`<T: Comparable + Serializable>`); vazio = irrestrito.
+ */
+export interface TypeParameter {
+  name: string;
+  bounds: string[];
+  span?: Span;
+}
 
 export interface NamedTypeNode {
   kind: "NamedTypeNode";
@@ -220,6 +258,7 @@ export interface IndexExpr {
 export interface TraitDeclaration {
   kind: "TraitDeclaration";
   name: string;
+  typeParameters?: TypeParameter[];
   methods: {
     name: string;
     parameters: Parameter[];
@@ -239,6 +278,10 @@ export interface ImportDeclaration {
 export interface ImplDeclaration {
   kind: "ImplDeclaration";
   structName: string;
+  typeParameters?: TypeParameter[];
+  /** Argumentos de tipo do alvo: `impl<T> Box<T>` → ["T"]. */
+  targetTypeArgs?: TypeNode[];
+  traitTypeArgs?: TypeNode[];
   traitName?: string; // Opcional: só preenchido se for `impl Trait for Struct`
   methods: FunctionDeclaration[];
   span?: Span;
@@ -247,6 +290,7 @@ export interface ImplDeclaration {
 export interface StructDeclaration {
   kind: "StructDeclaration";
   name: string;
+  typeParameters?: TypeParameter[];
   properties: { name: string; typeAnnotation: TypeNode; span?: Span }[];
   span?: Span;
 }
@@ -270,6 +314,8 @@ export interface Parameter {
   typeAnnotation: TypeNode;
   isMut?: boolean;
   span?: Span;
+  /** Endereço (depth, slot) da variável lexical (padrão/resolvido pelo Resolver). */
+  resolvedSlot?: SlotRef;
 }
 
 export interface AttributeNode {
@@ -282,11 +328,20 @@ export interface AttributeNode {
 export interface FunctionDeclaration {
   kind: "FunctionDeclaration";
   name: string;
+  typeParameters?: TypeParameter[];
   parameters: Parameter[];
   returnType?: TypeNode | undefined;
   body: BlockStmt;
   attributes?: AttributeNode[];
+  /**
+   * Marcação de efeito da RFC-051 §3.2, preenchida pelo passe de análise
+   * (`effect_analysis.ts`) depois do checker. `false` garante que a função é
+   * puramente síncrona; ausente/`true` significa que pode suspender.
+   */
+  maySuspend?: boolean;
   span?: Span;
+  /** Quantidade de slots (parâmetros + variáveis locais nomeadas) do escopo da função. */
+  slotCount?: number;
 }
 
 export interface ReturnStmt {
@@ -306,6 +361,8 @@ export interface BlockStmt {
   kind: "BlockStmt";
   body: Stmt[];
   span?: Span;
+  /** Quantidade de slots do escopo criado para este bloco. */
+  slotCount?: number;
 }
 
 export interface IfStmt {
@@ -333,6 +390,8 @@ export interface ForStmt {
   iterable: Expr;
   body: BlockStmt;
   span?: Span;
+  /** Slots dos nomes de laço: [iteratorName, indexName?] (Resolver). */
+  resolvedSlots?: SlotRef[];
 }
 
 export interface VarDeclaration {
@@ -342,6 +401,8 @@ export interface VarDeclaration {
   typeAnnotation?: TypeNode | undefined;
   isMut: boolean;
   span?: Span;
+  /** Endereço (depth, slot) da variável (Resolver). */
+  resolvedSlot?: SlotRef;
 }
 
 export interface ConstDeclaration {
@@ -350,6 +411,8 @@ export interface ConstDeclaration {
   value: Expr;
   typeAnnotation?: TypeNode | undefined;
   span?: Span;
+  /** Endereço (depth, slot) da variável (Resolver). */
+  resolvedSlot?: SlotRef;
 }
 
 export interface PrintStmt {
@@ -383,6 +446,8 @@ export interface Identifier {
   kind: "Identifier";
   symbol: string;
   span?: Span;
+  /** Endereço (depth, slot) da variável resolvida pelo Resolver. */
+  resolvedSlot?: SlotRef;
 }
 
 // --- Enum e Pattern Matching ---
@@ -396,6 +461,7 @@ export interface EnumVariantDecl {
 export interface EnumDeclaration {
   kind: "EnumDeclaration";
   name: string;
+  typeParameters?: TypeParameter[];
   variants: EnumVariantDecl[];
   /**
    * Parâmetros de tipo do enum (ex: ["T", "E"] em `Result<T, E>`).
@@ -406,15 +472,39 @@ export interface EnumDeclaration {
 }
 
 export interface MatchArm {
-  enumName: string;
-  variantName: string;
+  /**
+   * Discrimina o tipo de padrão (RFC-050 §3.1):
+   * - "variant": padrão `Enum.Variant(binders...)`
+   * - "wildcard": padrão `_`
+   */
+  pattern: "variant" | "wildcard";
+  enumName?: string; // Só para padrão "variant"
+  variantName?: string; // Só para padrão "variant"
   binders: string[]; // Variáveis para mapear o payload (ex: v em Ok(v))
   body: BlockStmt;
+  /** Slots dos binders: um SlotRef por binder (Resolver). */
+  resolvedSlots?: SlotRef[];
+  /**
+   * Guard `if <cond>` (RFC-050 §3.2). É avaliado após o binding do padrão
+   * casar e tem os binders disponíveis.
+   */
+  guard?: Expr;
   span?: Span;
 }
 
 export interface MatchStmt {
   kind: "MatchStmt";
+  value: Expr;
+  arms: MatchArm[];
+  span?: Span;
+}
+
+/**
+ * `match` usado como expressão (RFC-050 §3.3): o valor do match é o valor
+ * de cada braço — a última expressão do bloco de cada braço.
+ */
+export interface MatchExpr {
+  kind: "MatchExpr";
   value: Expr;
   arms: MatchArm[];
   span?: Span;
@@ -443,6 +533,13 @@ export interface LambdaExpr {
   kind: "LambdaExpr";
   parameters: Parameter[];
   body: BlockStmt;
+  /**
+   * Marcação de efeito da RFC-051 §3.2. Uma lambda é uma função anônima: quando
+   * é passada como valor, o alvo da chamada deixa de ser resolvível
+   * estaticamente e a análise é conservadora — mas o corpo dela ainda pode
+   * rodar no caminho síncrono quando não suspende.
+   */
+  maySuspend?: boolean;
   span?: Span;
 }
 
@@ -458,4 +555,6 @@ export interface CatchExpr {
   errorBinder: string;
   body: BlockStmt;
   span?: Span;
+  /** Endereço (depth, slot) do binder do catch (Resolver). */
+  resolvedSlot?: SlotRef;
 }

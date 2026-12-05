@@ -1,0 +1,6 @@
+error[E2050]: ausente
+ --> tests/65_expect_option_none_runtime.flex:4:7
+  |
+4 | print(o.expect("ausente"));
+  |       ^^^^^^^^
+  |

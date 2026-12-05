@@ -8,6 +8,8 @@
  *   // parity: nondeterministic <razão>   -> compila e executa, mas não compara stdout
  *                                           (usado por testes de concorrência, cuja
  *                                            ordem de saída não é determinística em Go)
+ *   // parity: runtime-error <razão>      -> os dois modos devem abortar com a mesma
+ *                                           mensagem de erro de runtime (sem stack trace)
  */
 import * as fs from "fs";
 import * as os from "os";
@@ -25,6 +27,7 @@ registry.register(echoModule);
 
 const testsDir = path.join(process.cwd(), "tests");
 const RUN_TIMEOUT_MS = 30_000;
+const INTERNAL_ERROR_MARKER = "erro interno do compilador";
 
 const green = (s: string) => `\x1b[32m${s}\x1b[0m`;
 const red = (s: string) => `\x1b[31m${s}\x1b[0m`;
@@ -53,15 +56,23 @@ function findGo(): string | null {
   return null;
 }
 
-function parityMode(source: string): { mode: "compare" | "nondeterministic"; reason: string } {
+type ParityMode = "compare" | "nondeterministic" | "runtime-error";
+
+function parityMode(source: string): { mode: ParityMode; reason: string } {
   const match = source.match(/^\s*\/\/\s*parity:\s*(\S+)\s*(.*)$/m);
   if (!match) return { mode: "compare", reason: "" };
 
   const declared = match[1]!;
-  if (declared !== "nondeterministic") {
+  if (declared !== "nondeterministic" && declared !== "runtime-error") {
     throw new Error(`Diretiva de paridade desconhecida: '${declared}'`);
   }
-  return { mode: "nondeterministic", reason: (match[2] ?? "").trim() };
+  return { mode: declared, reason: (match[2] ?? "").trim() };
+}
+
+/** Extrai a mensagem do panic Go, que é o que deve casar com o FlexError do interpretador. */
+function goPanicMessage(stderr: string): string | null {
+  const match = stderr.match(/^panic: (.*)$/m);
+  return match ? match[1]! : null;
 }
 
 function diff(expected: string, actual: string): string {
@@ -129,13 +140,21 @@ async function runParity() {
 
     // --- Modo interpretado ---
     let interpreted = "";
+    let interpretedError: string | null = null;
     try {
       const interpreter = new Interpreter((msg: string) => {
         interpreted += msg + "\n";
       });
       await interpreter.run(graph);
     } catch (e: any) {
-      interpreted += e.message + "\n";
+      interpretedError = e?.message ?? String(e);
+      interpreted += interpretedError + "\n";
+    }
+
+    if (interpreted.includes(INTERNAL_ERROR_MARKER)) {
+      console.log(`${red("[FAIL]")} ${file} — saída interpretada contém "${INTERNAL_ERROR_MARKER}"`);
+      failed++;
+      continue;
     }
 
     // --- Modo compilado ---
@@ -164,14 +183,51 @@ async function runParity() {
       continue;
     }
 
-    let compiled: string;
+    let compiled = "";
+    let compiledError: string | null = null;
     try {
       compiled = execFileSync(binPath, [], { encoding: "utf-8", timeout: RUN_TIMEOUT_MS, stdio: "pipe" });
     } catch (e: any) {
-      console.log(`${red("[FAIL]")} ${file} — binário Go falhou na execução:`);
-      console.log(String(e.stderr ?? e.message).trim());
-      console.log(dim(`  Go gerado: ${goPath}`));
-      failed++;
+      const stderr = String(e.stderr ?? e.message ?? "");
+      if (mode !== "runtime-error") {
+        console.log(`${red("[FAIL]")} ${file} — binário Go falhou na execução:`);
+        console.log(stderr.trim());
+        console.log(dim(`  Go gerado: ${goPath}`));
+        failed++;
+        continue;
+      }
+      compiled = String(e.stdout ?? "");
+      compiledError = goPanicMessage(stderr);
+      if (compiledError === null) {
+        console.log(`${red("[FAIL]")} ${file} — binário Go falhou sem panic reconhecível:`);
+        console.log(stderr.trim());
+        console.log(dim(`  Go gerado: ${goPath}`));
+        failed++;
+        continue;
+      }
+    }
+
+    if (mode === "runtime-error") {
+      if (interpretedError === null) {
+        console.log(`${red("[FAIL]")} ${file} — modo interpretado não falhou, mas o teste espera erro de runtime`);
+        failed++;
+        continue;
+      }
+      if (compiledError === null) {
+        console.log(`${red("[FAIL]")} ${file} — binário Go não falhou, mas o teste espera erro de runtime`);
+        failed++;
+        continue;
+      }
+      if (interpretedError !== compiledError) {
+        console.log(`${red("[FAIL]")} ${file} — mensagens de runtime divergem:`);
+        console.log(`  interpretado: ${JSON.stringify(interpretedError)}`);
+        console.log(`  compilado:    ${JSON.stringify(compiledError)}`);
+        console.log(dim(`  Go gerado: ${goPath}`));
+        failed++;
+        continue;
+      }
+      console.log(`${green("[PASS]")} ${file} ${dim(`(erro de runtime idêntico: ${interpretedError})`)}`);
+      passed++;
       continue;
     }
 

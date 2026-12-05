@@ -280,7 +280,21 @@ npm run test:http     # Live HTTP integration test suite
 npm run test:db       # Live PostgreSQL integration test suite
 npm run test:flexbank # FlexBank Fintech enterprise integration tests
 npm run test:vscode   # VSCode syntax grammar validation tests
+npm run test:bench-gate # Performance budget gate logic (RFC-052)
 ```
+
+### Performance Benchmarks (RFC-052)
+
+The benchmark suite guards against performance regressions in the compiler itself. It measures four metrics per case — interpreted time, compiled (Go binary) time, `flex build` time, and peak memory — and compares them against a versioned baseline.
+
+```bash
+npm run bench         # Run benchmarks and validate against benchmarks/baseline.json
+npm run bench:accept  # Re-record the baseline (deliberate act — shows up in the PR diff)
+```
+
+The budget gate: a regression **above 25% fails the build**, between 10% and 25% warns, and anything below an absolute noise floor is ignored — without that floor, a 1 ms jitter on a 2 ms compiled binary would read as "+50%" and fail the build for no reason.
+
+Go is optional: without it in `PATH` the suite still runs, skipping the compiled-mode metrics with a clear warning. The gate runs automatically on every pull request and push to `main`.
 
 ---
 

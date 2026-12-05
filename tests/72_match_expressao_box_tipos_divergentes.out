@@ -1,0 +1,6 @@
+error[E2035]: match arms must produce the same type: arm 0 produces Box<Int> but arm 1 produces Box<String>
+ --> tests/72_match_expressao_box_tipos_divergentes.flex:12:9
+   |
+12 | let v = match e {
+   |         ^^^^^^^^^
+   |

@@ -36,6 +36,28 @@ func dividir(a: Int, b: Int) -> Result<Int, String> {
 
 ---
 
+## 🧩 Combinadores
+
+`Option` e `Result` expõem combinadores funcionais, então transformar um valor não exige `match`:
+
+```flexlang
+let idade = buscar_idade(id)
+    .map(|n| { return n + 1; })
+    .unwrap_or(0);
+
+let usuario = buscar_usuario(id)
+    .ok_or("usuario nao encontrado")?;
+```
+
+| Tipo | Combinadores |
+|---|---|
+| `Option<T>` | `is_some`, `is_none`, `map`, `and_then`, `filter`, `unwrap_or`, `unwrap_or_else`, `ok_or`, `expect` |
+| `Result<T, E>` | `is_ok`, `is_err`, `map`, `map_err`, `and_then`, `unwrap_or`, `unwrap_or_else`, `ok`, `expect` |
+
+`unwrap_or_else` é preguiçoso: a closure de fallback só roda quando não há valor. Não existe `unwrap()`; use `expect("mensagem")` para abortar com contexto ou `unwrap_or(...)` para um padrão.
+
+---
+
 ## ❓ O Operador de Propagação (`?`)
 
 O operador `?` extrai o valor de `Result.Ok(v)` ou `Option.Some(v)`. Se a expressão for `Err(e)` ou `None`, ela **retorna imediatamente** da função corrente:

@@ -1,0 +1,6 @@
+error[E2041]: Nada does not implement 'Printable', required by 'mostrar'
+ --> tests/57_generics_errors.flex:17:7
+   |
+17 | print(mostrar(n));
+   |       ^^^^^^^^^^
+   |

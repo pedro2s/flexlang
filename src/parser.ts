@@ -13,6 +13,7 @@ import {
   type StructDeclaration,
   type ImplDeclaration,
   type TypeNode,
+  type TypeParameter,
   type EnumDeclaration,
   type MatchArm,
   type EnumVariantDecl,
@@ -25,6 +26,7 @@ import {
   type Span,
   type IfStmt,
   type MatchStmt,
+  type MatchExpr,
   type ConstDeclaration,
   type AttributeNode,
 } from "./ast";
@@ -185,6 +187,7 @@ export class Parser {
   private parseTraitDeclaration(): TraitDeclaration {
     const startToken = this.consume(TokenType.Trait);
     const name = this.consume(TokenType.Identifier).value;
+    const typeParameters = this.parseTypeParameters();
     this.consume(TokenType.LBrace);
 
     const methods = [];
@@ -227,6 +230,7 @@ export class Parser {
     return {
       kind: "TraitDeclaration",
       name,
+      typeParameters,
       methods,
       span: this.spanFrom(startToken, endToken),
     };
@@ -260,13 +264,21 @@ export class Parser {
 
   private parseImplDeclaration(): ImplDeclaration {
     const startToken = this.consume(TokenType.Impl);
+    // `impl<T>` — parâmetros do bloco vêm antes do alvo (RFC-047 §3.1)
+    const typeParameters = this.parseTypeParameters();
+
     let traitName: string | undefined = undefined;
+    let traitTypeArgs: TypeNode[] | undefined = undefined;
     let structName = this.consume(TokenType.Identifier).value;
+    // Argumentos de tipo do alvo: `impl<T> Box<T>` → `<T>`
+    let targetTypeArgs = this.parseTypeArgumentList();
 
     if (this.current().type === TokenType.For) {
       this.consume(TokenType.For);
       traitName = structName;
+      traitTypeArgs = targetTypeArgs;
       structName = this.consume(TokenType.Identifier).value;
+      targetTypeArgs = this.parseTypeArgumentList();
     }
 
     this.consume(TokenType.LBrace);
@@ -282,6 +294,9 @@ export class Parser {
     return {
       kind: "ImplDeclaration",
       structName,
+      typeParameters,
+      targetTypeArgs,
+      traitTypeArgs,
       traitName,
       methods,
       span: this.spanFrom(startToken, endToken),
@@ -291,6 +306,7 @@ export class Parser {
   private parseEnumDeclaration(): EnumDeclaration {
     const startToken = this.consume(TokenType.Enum);
     const name = this.consume(TokenType.Identifier).value;
+    const typeParameters = this.parseTypeParameters();
 
     this.consume(TokenType.LBrace);
     const variants: EnumVariantDecl[] = [];
@@ -328,6 +344,7 @@ export class Parser {
     return {
       kind: "EnumDeclaration",
       name,
+      typeParameters,
       variants,
       span: this.spanFrom(startToken, endToken),
     };
@@ -336,6 +353,7 @@ export class Parser {
   private parseStructDeclaration(): StructDeclaration {
     const startToken = this.consume(TokenType.Struct);
     const name = this.consume(TokenType.Identifier).value;
+    const typeParameters = this.parseTypeParameters();
 
     this.consume(TokenType.LBrace);
     const properties: { name: string; typeAnnotation: TypeNode; span?: Span }[] = [];
@@ -363,6 +381,7 @@ export class Parser {
     return {
       kind: "StructDeclaration",
       name,
+      typeParameters,
       properties,
       span: this.spanFrom(startToken, endToken),
     };
@@ -403,6 +422,7 @@ export class Parser {
   private parseFunctionDeclaration(attributes?: AttributeNode[]): FunctionDeclaration {
     const startToken = this.consume(TokenType.Func);
     const name = this.consume(TokenType.Identifier).value;
+    const typeParameters = this.parseTypeParameters();
 
     this.consume(TokenType.LParen);
     const parameters: Parameter[] = [];
@@ -453,6 +473,7 @@ export class Parser {
     return {
       kind: "FunctionDeclaration",
       name,
+      typeParameters,
       parameters,
       returnType,
       body,
@@ -554,61 +575,128 @@ export class Parser {
   }
 
   private parseMatchStmt(): MatchStmt {
+    const { value, arms, span } = this.parseMatchValue();
+    return {
+      kind: "MatchStmt",
+      value,
+      arms,
+      span,
+    };
+  }
+
+  /**
+   * Parseia `match <valor> { braços }` em qualquer posição (statement ou
+   * expressão). O `span` abrange `match` até o `}` final dos braços.
+   */
+  private parseMatchValue(): { value: Expr; arms: MatchArm[]; span: Span } {
     const startToken = this.consume(TokenType.Match);
     const value = this.parseExpression();
 
     this.consume(TokenType.LBrace);
+    const arms = this.parseMatchArms();
+    const endToken = this.consume(TokenType.RBrace);
+    return {
+      value,
+      arms,
+      span: this.spanFrom(startToken, endToken),
+    };
+  }
+
+  /**
+   * Parseia os braços de um `match`: padrões `Enum.Variant(binders...)`,
+   * wildcard `_` (RFC-050 §3.1) e guards `if <cond>` (RFC-050 §3.2).
+   * O wildcard precisa ser o último braço.
+   */
+  private parseMatchArms(): MatchArm[] {
     const arms: MatchArm[] = [];
+    let sawWildcard = false;
 
     while (this.current().type !== TokenType.RBrace && this.current().type !== TokenType.EOF) {
-      const armStart = this.current();
-      const enumName = this.consume(TokenType.Identifier).value;
-      this.consume(TokenType.Dot);
-      const variantName = this.consume(TokenType.Identifier).value;
-
-      const binders: string[] = [];
-      if (this.current().type === TokenType.LParen) {
-        this.consume(TokenType.LParen);
-        while (this.current().type !== TokenType.RParen && this.current().type !== TokenType.EOF) {
-          binders.push(this.consume(TokenType.Identifier).value);
-          if (this.current().type === TokenType.Comma) {
-            this.consume(TokenType.Comma);
-          }
-        }
-        this.consume(TokenType.RParen);
-      }
-
-      // RFC-016: => foi eliminado — braço entra direto no bloco.
-      // Se alguém usar a sintaxe antiga, emitimos diagnóstico amigável.
-      if (this.current().type === TokenType.FatArrow) {
+      if (sawWildcard) {
         throw new FlexError(
-          "E1002",
-          "sintaxe '=>' foi removida dos braços de match na v0.2 — use diretamente o bloco",
+          "E1001",
+          "SyntaxError: wildcard '_' must be the last match arm — no arm may follow '_'",
           this.spanFrom(this.current(), this.current()),
-          "remova o '=>' e mantenha apenas o bloco { ... }",
         );
       }
-      const body = this.parseBlock();
-      arms.push({
-        enumName,
-        variantName,
-        binders,
-        body,
-        span: this.spanFrom(armStart, this.previous()),
-      });
+
+      const armStart = this.current();
+      let arm: MatchArm;
+
+      if (this.current().type === TokenType.Identifier && this.current().value === "_") {
+        // RFC-050 §3.1: `_` é um padrão que casa qualquer variante não
+        // coberta pelos braços anteriores.
+        this.consume(TokenType.Identifier);
+        let guard: Expr | undefined;
+        if (this.current().type === TokenType.If) {
+          this.consume(TokenType.If);
+          guard = this.parseExpression();
+        }
+        const body = this.parseBlock();
+        arm = {
+          pattern: "wildcard",
+          binders: [],
+          body,
+          guard,
+          span: this.spanFrom(armStart, this.previous()),
+        };
+        sawWildcard = true;
+      } else {
+        const enumName = this.consume(TokenType.Identifier).value;
+        this.consume(TokenType.Dot);
+        const variantName = this.consume(TokenType.Identifier).value;
+
+        const binders: string[] = [];
+        if (this.current().type === TokenType.LParen) {
+          this.consume(TokenType.LParen);
+          while (this.current().type !== TokenType.RParen && this.current().type !== TokenType.EOF) {
+            binders.push(this.consume(TokenType.Identifier).value);
+            if (this.current().type === TokenType.Comma) {
+              this.consume(TokenType.Comma);
+            }
+          }
+          this.consume(TokenType.RParen);
+        }
+
+        // RFC-016: => foi eliminado — braço entra direto no bloco.
+        // Se alguém usar a sintaxe antiga, emitimos diagnóstico amigável.
+        if (this.current().type === TokenType.FatArrow) {
+          throw new FlexError(
+            "E1002",
+            "sintaxe '=>' foi removida dos braços de match na v0.2 — use diretamente o bloco",
+            this.spanFrom(this.current(), this.current()),
+            "remova o '=>' e mantenha apenas o bloco { ... }",
+          );
+        }
+
+        // RFC-050 §3.2: guard `if <cond>` após o padrão (binders já foram
+        // extraídos, então estão disponíveis na condição).
+        let guard: Expr | undefined;
+        if (this.current().type === TokenType.If) {
+          this.consume(TokenType.If);
+          guard = this.parseExpression();
+        }
+
+        const body = this.parseBlock();
+        arm = {
+          pattern: "variant",
+          enumName,
+          variantName,
+          binders,
+          body,
+          guard,
+          span: this.spanFrom(armStart, this.previous()),
+        };
+      }
+
+      arms.push(arm);
 
       if (this.current().type === TokenType.Comma) {
         this.consume(TokenType.Comma);
       }
     }
 
-    const endToken = this.consume(TokenType.RBrace);
-    return {
-      kind: "MatchStmt",
-      value,
-      arms,
-      span: this.spanFrom(startToken, endToken),
-    };
+    return arms;
   }
 
   private parseScopeStmt(): ScopeStmt {
@@ -706,7 +794,64 @@ export class Parser {
   }
 
   // =========== PARSER DE TIPOS ===========
+  /**
+   * Lista de parâmetros de tipo de uma declaração: `<T>`, `<T, U>`, `<T: Comparable>`
+   * (RFC-047 §3.1/§3.2). Devolve [] quando não há `<`.
+   *
+   * Em posição de DECLARAÇÃO o `<` nunca é ambíguo com comparação — só aparece
+   * logo após o nome da struct/enum/func/trait, onde uma expressão não pode estar.
+   */
+  /** Lista de argumentos de tipo em posição de declaração: `Box<T>` → [T]. */
+  private parseTypeArgumentList(): TypeNode[] {
+    if (this.current().type !== TokenType.Lt) return [];
+    this.consume(TokenType.Lt);
+    const args: TypeNode[] = [];
+    while (this.current().type !== TokenType.Gt && this.current().type !== TokenType.EOF) {
+      args.push(this.parseTypeAnnotation());
+      if (this.current().type === TokenType.Comma) this.consume(TokenType.Comma);
+    }
+    this.consume(TokenType.Gt);
+    return args;
+  }
+
+  private parseTypeParameters(): TypeParameter[] {
+    if (this.current().type !== TokenType.Lt) return [];
+    this.consume(TokenType.Lt);
+
+    const params: TypeParameter[] = [];
+    while (this.current().type !== TokenType.Gt && this.current().type !== TokenType.EOF) {
+      const nameToken = this.consume(TokenType.Identifier);
+      const bounds: string[] = [];
+
+      // `<T: Comparable + Serializable>`
+      if (this.current().type === TokenType.Colon) {
+        this.consume(TokenType.Colon);
+        do {
+          bounds.push(this.consume(TokenType.Identifier).value);
+        } while (this.match(TokenType.Plus));
+      }
+
+      params.push({ name: nameToken.value, bounds, span: this.spanFrom(nameToken, nameToken) });
+      if (this.current().type === TokenType.Comma) this.consume(TokenType.Comma);
+    }
+    this.consume(TokenType.Gt);
+    return params;
+  }
+
   private parseTypeAnnotation(): TypeNode {
+    // `dyn Trait` / `dyn Trait<T>` — objeto-trait (RFC-048 §3.1)
+    if (this.current().type === TokenType.Dyn) {
+      const dynToken = this.consume(TokenType.Dyn);
+      const traitToken = this.consume(TokenType.Identifier);
+      const typeArguments = this.parseTypeArgumentList();
+      return {
+        kind: "DynTypeNode",
+        traitName: traitToken.value,
+        typeArguments,
+        span: this.spanFrom(dynToken, traitToken),
+      };
+    }
+
     if (this.current().type === TokenType.LBracket) {
       const startToken = this.consume(TokenType.LBracket);
       const elementType = this.parseTypeAnnotation();
@@ -974,7 +1119,8 @@ export class Parser {
     while (
       this.current().type === TokenType.Dot ||
       this.current().type === TokenType.LBracket ||
-      this.current().type === TokenType.Question
+      this.current().type === TokenType.Question ||
+      this.current().type === TokenType.LParen
     ) {
       if (this.current().type === TokenType.Question) {
         const qToken = this.consume(TokenType.Question);
@@ -1004,6 +1150,18 @@ export class Parser {
           object,
           index,
           span: this.combineSpans(object.span, rbSpan),
+        };
+      } else if (this.current().type === TokenType.LParen) {
+        // Encadeamento após `?`: `expr?.ok_or(e)?` (RFC-049 §3.3).
+        this.consume(TokenType.LParen);
+        const args = this.parseArguments();
+        const rParen = this.consume(TokenType.RParen);
+        const rpSpan = this.spanFrom(rParen, rParen);
+        object = {
+          kind: "CallExpr",
+          caller: object,
+          args,
+          span: this.combineSpans(object.span, rpSpan),
         };
       }
     }
@@ -1248,6 +1406,10 @@ export class Parser {
       return expr;
     } else if (token.type === TokenType.Pipe || token.type === TokenType.Or) {
       return this.parseLambdaExpr();
+    } else if (token.type === TokenType.Match) {
+      // RFC-050 §3.3: `match` em posição de expressão (em `let`, argumento,
+      // `return`, etc.) vira um MatchExpr.
+      return this.parseMatchExpr();
     } else {
       throw new FlexError(
         "E1001",
@@ -1255,6 +1417,20 @@ export class Parser {
         this.spanFrom(token, token),
       );
     }
+  }
+
+  /**
+   * Parsea um `match` no contexto de expressão, produzindo um `MatchExpr`
+   * (o valor do match é o valor de cada braço).
+   */
+  private parseMatchExpr(): MatchExpr {
+    const { value, arms, span } = this.parseMatchValue();
+    return {
+      kind: "MatchExpr",
+      value,
+      arms,
+      span,
+    };
   }
 
   /**

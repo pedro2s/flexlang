@@ -1,0 +1,6 @@
+error[E2037]: return is not allowed inside a match arm when the match is used as an expression (it would return from the enclosing function)
+ --> tests/67_match_expressao_return.flex:9:9
+  |
+9 |         E.X(n) { return n; },
+  |         ^^^^^^^^^^^^^^^^^^^^
+  |

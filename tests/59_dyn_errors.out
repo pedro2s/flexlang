@@ -1,0 +1,6 @@
+error[E2013]: Argument 1 of function 'describe' must be dyn Shape, got SemImpl
+ --> tests/59_dyn_errors.flex:17:16
+   |
+17 | print(describe(n));
+   |                ^
+   |

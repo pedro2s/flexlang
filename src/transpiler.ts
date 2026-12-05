@@ -7,6 +7,10 @@ import type {
   FunctionDeclaration,
   Parameter,
   StructDeclaration,
+  TypeParameter,
+  MatchStmt,
+  MatchExpr,
+  MatchArm,
 } from "./ast";
 import type { FlexType, TypeMap } from "./checker";
 import * as path from "path";
@@ -249,6 +253,11 @@ export class GoTranspiler {
     }
 
     if (this.usedBuiltins.size > 0) {
+      // Os combinadores de um embutido podem devolver o outro (`Result.ok()` →
+      // `Option`, `Option.ok_or(...)` → `Result`), então as duas definições
+      // entram juntas quando qualquer uma é referenciada.
+      this.usedBuiltins.add("Result");
+      this.usedBuiltins.add("Option");
       lines.push("// --- FlexLang stdlib: Result / Option ---");
       for (const builtin of builtinEnums()) {
         if (!this.usedBuiltins.has(builtin.name)) continue;
@@ -406,20 +415,24 @@ export class GoTranspiler {
         break;
       }
 
-      case "StructDeclaration":
-        this.emitLine(`type ${this.goIdent(stmt.name)} struct {`);
+      case "StructDeclaration": {
+        const structParams = this.typeParamSet(stmt.typeParameters);
+        this.emitLine(
+          `type ${this.goIdent(stmt.name)}${this.goTypeParamClause(stmt.typeParameters)} struct {`,
+        );
         this.indent();
         for (const prop of stmt.properties) {
           // Campo exportado (maiúsculo): sem isso, json.Marshal/Unmarshal do Go
           // ignora silenciosamente o campo (reflection não enxerga não-exportado).
           // A tag preserva o nome original no JSON, igual ao modo interpretado.
           this.emitLine(
-            `${this.goFieldName(prop.name)} ${this.transpileType(prop.typeAnnotation)} \`json:"${prop.name}"\``,
+            `${this.goFieldName(prop.name)} ${this.transpileType(prop.typeAnnotation, structParams)} \`json:"${prop.name}"\``,
           );
         }
         this.dedent();
         this.emitLine(`}`);
         break;
+      }
 
       case "EnumDeclaration":
         this.transpileEnum(stmt);
@@ -428,7 +441,10 @@ export class GoTranspiler {
       case "FunctionDeclaration":
         if (this.funcDepth === 0) {
           this.emitLine(
-            `func ${this.goIdent(stmt.name)}(${this.transpileParams(stmt.parameters)})${this.suffixType(stmt)} {`,
+            `func ${this.goIdent(stmt.name)}${this.goTypeParamClause(stmt.typeParameters)}(${this.transpileParams(
+              stmt.parameters,
+              this.typeParamSet(stmt.typeParameters),
+            )})${this.suffixType(stmt, this.typeParamSet(stmt.typeParameters))} {`,
           );
           this.indent();
           this.funcDepth++;
@@ -446,11 +462,16 @@ export class GoTranspiler {
 
       case "ImplDeclaration":
         // Em Go, métodos são anexados ao ponteiro da struct: func (self *Struct) Method()
+        const implParams = this.typeParamSet(stmt.typeParameters);
+        const recvSuffix = this.goTypeArgSuffix(stmt.typeParameters);
         for (const method of stmt.methods) {
           this.emitLine(
-            `func (self *${this.goIdent(stmt.structName)}) ${this.goIdent(method.name)}(${this.transpileParams(
-              method.parameters,
-            )})${this.suffixType(method)} {`,
+            // Em Go os parâmetros de tipo do método genérico vivem no RECEPTOR
+            // (`func (self *Box[T]) get() T`) — Go não aceita parâmetro de tipo
+            // próprio em método (RFC-047 §7).
+            `func (self *${this.goIdent(stmt.structName)}${recvSuffix}) ${this.goIdent(
+              method.name,
+            )}(${this.transpileParams(method.parameters, implParams)})${this.suffixType(method, implParams)} {`,
           );
           this.indent();
           this.funcDepth++;
@@ -462,7 +483,9 @@ export class GoTranspiler {
         break;
 
       case "TraitDeclaration":
-        this.emitLine(`type ${this.goIdent(stmt.name)} interface {`);
+        this.emitLine(
+          `type ${this.goIdent(stmt.name)}${this.goTypeParamClause(stmt.typeParameters)} interface {`,
+        );
         this.indent();
         for (const method of stmt.methods) {
           this.emitLine(
@@ -681,35 +704,168 @@ export class GoTranspiler {
     // Go serve a todas as instanciações, e a asserção acontece na extração.
     const typeParams = new Set(decl.typeParams ?? []);
 
-    this.emitLine(`type ${enumName} interface{ ${marker}(); unwrap() any }`);
+    // Result/Option declaram também os combinadores que não introduzem um novo
+    // parâmetro de tipo (RFC-049 §6). Os genéricos (map/and_then/ok_or/...)
+    // ficam como funções livres, porque Go não aceita método genérico.
+    const combinators =
+      decl.name === "Result"
+        ? "; is_ok() bool; is_err() bool; unwrap_or(any) any; unwrap_or_else(func(any) any) any; ok() Option; expect(string) any"
+        : decl.name === "Option"
+          ? "; is_some() bool; is_none() bool; unwrap_or(any) any; unwrap_or_else(func() any) any; filter(func(any) bool) Option; expect(string) any"
+          : "";
+
+    this.emitLine(`type ${enumName} interface{ ${marker}()${combinators} }`);
     this.emitLine("");
 
     for (const variant of decl.variants) {
       const typeName = this.variantTypeName(decl.name, variant.name);
       const value = this.variantValueName(decl.name, variant.name);
       const payload = variant.payload ?? [];
-      const isSuccess = variant === decl.variants[0];
 
       if (payload.length === 0) {
         this.emitLine(`type ${typeName} struct{}`);
         this.emitLine(`func (${typeName}) ${marker}() {}`);
-        this.emitLine(`func (${typeName}) unwrap() any { panic("Cannot unwrap unit variant") }`);
         this.emitLine(`var ${value} ${enumName} = ${typeName}{}`);
       } else {
-        const fields = payload.map((t, i) => `Field${i} ${this.transpileType(t, typeParams)}`).join("; ");
-        const params = payload.map((t, i) => `f${i} ${this.transpileType(t, typeParams)}`).join(", ");
+        const fields = payload
+          .map((t, i) => `Field${i} ${this.transpileType(t, typeParams, "erase")}`)
+          .join("; ");
+        const params = payload
+          .map((t, i) => `f${i} ${this.transpileType(t, typeParams, "erase")}`)
+          .join(", ");
         const init = payload.map((_, i) => `Field${i}: f${i}`).join(", ");
         this.emitLine(`type ${typeName} struct{ ${fields} }`);
         this.emitLine(`func (${typeName}) ${marker}() {}`);
-        if (isSuccess) {
-            this.emitLine(`func (s ${typeName}) unwrap() any { return s.Field0 }`);
-        } else {
-            this.emitLine(`func (s ${typeName}) unwrap() any { panic(s.Field0) }`);
-        }
         this.emitLine(`func ${value}_new(${params}) ${enumName} { return ${typeName}{${init}} }`);
       }
       this.emitLine("");
     }
+
+    if (decl.name === "Result") {
+      this.emitResultCombinators();
+    } else if (decl.name === "Option") {
+      this.emitOptionCombinators();
+    }
+  }
+
+  /**
+   * Métodos e funções livres dos combinadores de `Result` (RFC-049 §6).
+   * Os dois embutidos são emitidos juntos porque `Result.ok()` devolve `Option`
+   * e `Option.ok_or(...)` devolve `Result`.
+   */
+  private emitResultCombinators(): void {
+    this.usedBuiltins.add("Result");
+    this.usedBuiltins.add("Option");
+    const ok = this.variantTypeName("Result", "Ok");
+    const err = this.variantTypeName("Result", "Err");
+
+    this.emitLine(`func (s ${ok}) is_ok() bool { return true }`);
+    this.emitLine(`func (s ${err}) is_ok() bool { return false }`);
+    this.emitLine(`func (s ${ok}) is_err() bool { return false }`);
+    this.emitLine(`func (s ${err}) is_err() bool { return true }`);
+    this.emitLine(`func (s ${ok}) unwrap_or(_ any) any { return s.Field0 }`);
+    this.emitLine(`func (s ${err}) unwrap_or(d any) any { return d }`);
+    this.emitLine(`func (s ${ok}) unwrap_or_else(_ func(any) any) any { return s.Field0 }`);
+    this.emitLine(`func (s ${err}) unwrap_or_else(f func(any) any) any { return f(s.Field0) }`);
+    this.emitLine(`func (s ${ok}) ok() Option { return Option_Some_new(s.Field0) }`);
+    this.emitLine(`func (s ${err}) ok() Option { return Option_None }`);
+    this.emitLine(`func (s ${ok}) expect(_ string) any { return s.Field0 }`);
+    this.emitLine(`func (s ${err}) expect(msg string) any { panic(fmt.Sprint(msg, ": ", s.Field0)) }`);
+    this.emitLine("");
+
+    this.emitLine(`func Result_map[T, U any](r Result, f func(T) U) Result {`);
+    this.emitLine(`	switch v := r.(type) {`);
+    this.emitLine(`	case ${ok}:`);
+    this.emitLine(`		return Result_Ok_new(f(v.Field0.(T)))`);
+    this.emitLine(`	case ${err}:`);
+    this.emitLine(`		return v`);
+    this.emitLine(`	default:`);
+    this.emitLine(`		panic("unreachable: Result_map")`);
+    this.emitLine(`	}`);
+    this.emitLine(`}`);
+    this.emitLine("");
+
+    this.emitLine(`func Result_map_err[E, F any](r Result, f func(E) F) Result {`);
+    this.emitLine(`	switch v := r.(type) {`);
+    this.emitLine(`	case ${ok}:`);
+    this.emitLine(`		return v`);
+    this.emitLine(`	case ${err}:`);
+    this.emitLine(`		return Result_Err_new(f(v.Field0.(E)))`);
+    this.emitLine(`	default:`);
+    this.emitLine(`		panic("unreachable: Result_map_err")`);
+    this.emitLine(`	}`);
+    this.emitLine(`}`);
+    this.emitLine("");
+
+    this.emitLine(`func Result_and_then[T any](r Result, f func(T) Result) Result {`);
+    this.emitLine(`	switch v := r.(type) {`);
+    this.emitLine(`	case ${ok}:`);
+    this.emitLine(`		return f(v.Field0.(T))`);
+    this.emitLine(`	case ${err}:`);
+    this.emitLine(`		return v`);
+    this.emitLine(`	default:`);
+    this.emitLine(`		panic("unreachable: Result_and_then")`);
+    this.emitLine(`	}`);
+    this.emitLine(`}`);
+    this.emitLine("");
+  }
+
+  /** Métodos e funções livres dos combinadores de `Option` (RFC-049 §6). */
+  private emitOptionCombinators(): void {
+    this.usedBuiltins.add("Result");
+    this.usedBuiltins.add("Option");
+    const some = this.variantTypeName("Option", "Some");
+    const none = this.variantTypeName("Option", "None");
+
+    this.emitLine(`func (s ${some}) is_some() bool { return true }`);
+    this.emitLine(`func (s ${none}) is_some() bool { return false }`);
+    this.emitLine(`func (s ${some}) is_none() bool { return false }`);
+    this.emitLine(`func (s ${none}) is_none() bool { return true }`);
+    this.emitLine(`func (s ${some}) unwrap_or(_ any) any { return s.Field0 }`);
+    this.emitLine(`func (s ${none}) unwrap_or(d any) any { return d }`);
+    this.emitLine(`func (s ${some}) unwrap_or_else(_ func() any) any { return s.Field0 }`);
+    this.emitLine(`func (s ${none}) unwrap_or_else(f func() any) any { return f() }`);
+    this.emitLine(`func (s ${some}) filter(f func(any) bool) Option { if f(s.Field0) { return Option_Some_new(s.Field0) }; return Option_None }`);
+    this.emitLine(`func (s ${none}) filter(_ func(any) bool) Option { return Option_None }`);
+    this.emitLine(`func (s ${some}) expect(_ string) any { return s.Field0 }`);
+    this.emitLine(`func (s ${none}) expect(msg string) any { panic(msg) }`);
+    this.emitLine("");
+
+    this.emitLine(`func Option_map[T, U any](o Option, f func(T) U) Option {`);
+    this.emitLine(`	switch v := o.(type) {`);
+    this.emitLine(`	case ${some}:`);
+    this.emitLine(`		return Option_Some_new(f(v.Field0.(T)))`);
+    this.emitLine(`	case ${none}:`);
+    this.emitLine(`		return v`);
+    this.emitLine(`	default:`);
+    this.emitLine(`		panic("unreachable: Option_map")`);
+    this.emitLine(`	}`);
+    this.emitLine(`}`);
+    this.emitLine("");
+
+    this.emitLine(`func Option_and_then[T any](o Option, f func(T) Option) Option {`);
+    this.emitLine(`	switch v := o.(type) {`);
+    this.emitLine(`	case ${some}:`);
+    this.emitLine(`		return f(v.Field0.(T))`);
+    this.emitLine(`	case ${none}:`);
+    this.emitLine(`		return v`);
+    this.emitLine(`	default:`);
+    this.emitLine(`		panic("unreachable: Option_and_then")`);
+    this.emitLine(`	}`);
+    this.emitLine(`}`);
+    this.emitLine("");
+
+    this.emitLine(`func Option_ok_or[E any](o Option, err E) Result {`);
+    this.emitLine(`	switch v := o.(type) {`);
+    this.emitLine(`	case ${some}:`);
+    this.emitLine(`		return Result_Ok_new(v.Field0)`);
+    this.emitLine(`	case ${none}:`);
+    this.emitLine(`		return Result_Err_new(err)`);
+    this.emitLine(`	default:`);
+    this.emitLine(`		panic("unreachable: Option_ok_or")`);
+    this.emitLine(`	}`);
+    this.emitLine(`}`);
+    this.emitLine("");
   }
 
   /**
@@ -746,20 +902,51 @@ export class GoTranspiler {
   }
 
   private transpileMatch(stmt: Extract<Stmt, { kind: "MatchStmt" }>): void {
+    this.transpileMatchInner(stmt, undefined);
+  }
+
+  /**
+   * Transpilha um `match` (statement) ou o código de um `match` de expressão
+   * (quando `resultVar` é informado, cada braço atribui o valor — a última
+   * expressão do bloco — na variável de resultado).
+   */
+  private transpileMatchInner(stmt: MatchStmt | MatchExpr, resultVar?: string): void {
     const subject = this.transpileExpr(stmt.value);
     const genericArgs = this.genericArgsOf(stmt.value);
     const hasBinders = stmt.arms.some((arm) => arm.binders.length > 0);
     const bound = this.nextTmp("m");
 
-    // A exhaustiveness já foi validada pelo checker, então o switch não precisa
-    // de `default` — todas as variantes do enum estão cobertas por construção.
+    // Com guard, o codegen emite `if` encadeados sobre asserção de tipo
+    // (Go não aceita condição em case de type-switch), preservando a ordem
+    // dos braços (RFC-050 §5).
+    if (stmt.arms.some((arm) => arm.guard)) {
+      this.transpileMatchGuarded(stmt, subject, genericArgs, resultVar);
+      return;
+    }
+
+    // A exhaustiveness já foi validada pelo checker, então o `default` é
+    // inalcançável em termos de semântica. Ele é emitido mesmo assim por uma
+    // razão de codegen: o Go só considera um switch "terminante" se houver
+    // `default`, e sem isso uma função cujo corpo é um match exaustivo com
+    // `return` em cada braço falha a compilar com "missing return" — apesar de
+    // o checker já ter provado que todos os caminhos retornam.
     this.emitLine(hasBinders ? `switch ${bound} := ${subject}.(type) {` : `switch ${subject}.(type) {`);
 
+    let hasWildcard = false;
     for (const arm of stmt.arms) {
-      const decl = this.enums.get(arm.enumName);
-      const payload = decl?.variants.find((v) => v.name === arm.variantName)?.payload ?? [];
+      if (arm.pattern === "wildcard") {
+        // O wildcard `_` é o `default` do switch (RFC-050 §3.1/§5).
+        hasWildcard = true;
+        this.emitLine(`default:`);
+        this.indent();
+        this.transpileMatchArmBody(arm, resultVar);
+        this.dedent();
+        continue;
+      }
+      const decl = this.enums.get(arm.enumName!);
+      const payload = decl?.variants.find((v) => v.name === arm.variantName!)?.payload ?? [];
 
-      this.emitLine(`case ${this.variantTypeName(arm.enumName, arm.variantName, arm.binders.length)}:`);
+      this.emitLine(`case ${this.variantTypeName(arm.enumName!, arm.variantName!, arm.binders.length)}:`);
       this.indent();
       for (let i = 0; i < arm.binders.length; i++) {
         const binder = arm.binders[i]!;
@@ -768,14 +955,113 @@ export class GoTranspiler {
         } else {
           const { cast } = this.payloadAccess(decl, payload[i], genericArgs);
           this.emitLine(`${this.goIdent(binder)} := ${bound}.Field${i}${cast}`);
-          this.emitDiscardIfUnused(binder, arm.body.body);
+          this.emitMatchBinderDiscardIfUnused(binder, arm);
         }
       }
-      this.transpileStmts(arm.body.body);
+      this.transpileMatchArmBody(arm, resultVar);
+      this.dedent();
+    }
+
+    if (!hasWildcard) {
+      // `default` inalcançável, emitido por exigência do codegen (ver comentário acima).
+      this.emitLine(`default:`);
+      this.indent();
+      this.emitLine(`panic("unreachable: exhaustive match")`);
       this.dedent();
     }
 
     this.emitLine(`}`);
+  }
+
+  /**
+   * Transpilha o corpo de um braço de `match`. Em um match de expressão
+   * (`resultVar` informado), a última expressão do bloco é atribuída à
+   * variável de resultado.
+   */
+  private transpileMatchArmBody(arm: MatchArm, resultVar?: string): void {
+    const stmts = arm.body.body;
+    for (let i = 0; i < stmts.length; i++) {
+      const stmt = stmts[i]!;
+      if (resultVar !== undefined && i === stmts.length - 1 && stmt.kind === "ExpressionStatement") {
+        this.emitLine(`${resultVar} = ${this.transpileExpr(stmt.expression)};`);
+      } else {
+        this.transpileStmt(stmt, stmts.slice(i + 1));
+      }
+    }
+  }
+
+  /**
+   * Transpilos um `match` com guard (RFC-050 §5): o codegen emite `if`
+   * encadeados sobre asserção de tipo, preservando a ordem dos braços.
+   */
+  private transpileMatchGuarded(
+    stmt: MatchStmt | MatchExpr,
+    subject: string,
+    genericArgs: FlexType[],
+    resultVar: string | undefined,
+  ): void {
+    // Flag que registra se algum braço executou: como os braços são testados
+    // na ordem de escrita, o primeiro que casa (padrão e, se houver, guard)
+    // executa e os demais são ignorados.
+    const matched = this.nextTmp("mm");
+    this.emitLine(`var ${matched} bool;`);
+
+    for (const arm of stmt.arms) {
+      // Cada braço só executa se nenhum braço anterior executou.
+      this.emitLine(`if !${matched} {`);
+      this.indent();
+
+      if (arm.pattern === "wildcard") {
+        // Wildcard: último braço; roda quando nenhum braço anterior casou.
+        if (arm.guard) {
+          this.emitLine(`if ${this.transpileExpr(arm.guard)} {`);
+          this.indent();
+          this.transpileMatchArmBody(arm, resultVar);
+          this.emitLine(`${matched} = true`);
+          this.dedent();
+          this.emitLine(`}`);
+        } else {
+          this.transpileMatchArmBody(arm, resultVar);
+          this.emitLine(`${matched} = true`);
+        }
+      } else {
+        const decl = this.enums.get(arm.enumName!);
+        const payload = decl?.variants.find((v) => v.name === arm.variantName!)?.payload ?? [];
+        const caseType = this.variantTypeName(arm.enumName!, arm.variantName!, arm.binders.length);
+        this.emitLine(`if v, ok := ${subject}.(${caseType}); ok {`);
+        this.indent();
+        for (let i = 0; i < arm.binders.length; i++) {
+          const binder = arm.binders[i]!;
+          if (binder === "_") {
+            this.emitLine(`_ = v.Field${i}`);
+          } else {
+            const { cast } = this.payloadAccess(decl, payload[i], genericArgs);
+            this.emitLine(`${this.goIdent(binder)} := v.Field${i}${cast}`);
+            this.emitMatchBinderDiscardIfUnused(binder, arm);
+          }
+        }
+        if (arm.binders.length === 0) {
+          // `v` precisa ser referenciado para o Go não reclamar do unused.
+          this.emitLine(`_ = v`);
+        }
+        if (arm.guard) {
+          this.emitLine(`if ${this.transpileExpr(arm.guard)} {`);
+          this.indent();
+          this.transpileMatchArmBody(arm, resultVar);
+          this.emitLine(`${matched} = true`);
+          this.dedent();
+          this.emitLine(`}`);
+        } else {
+          this.transpileMatchArmBody(arm, resultVar);
+          this.emitLine(`${matched} = true`);
+        }
+        this.emitLine(`}`);
+        this.dedent();
+      }
+
+      this.emitLine(`}`);
+      this.dedent();
+    }
   }
 
   // =========== EXPRESSÕES ===========
@@ -846,7 +1132,15 @@ export class GoTranspiler {
         const props = expr.properties
           .map((p) => `${isUserStruct ? this.goFieldName(p.name) : this.goIdent(p.name)}: ${this.transpileExpr(p.value)}`)
           .join(", ");
-        return `&${this.goIdent(expr.structName)}{${props}}`;
+
+        // Go exige instanciar o tipo genérico na construção: `&Box[int]{...}`.
+        // Os argumentos vêm do tipo que o checker já resolveu (RFC-047 §6).
+        const resolved = this.types.get(expr);
+        const targs =
+          resolved?.kind === "Struct" && resolved.genericArgs.length > 0
+            ? `[${resolved.genericArgs.map((a) => this.goType(a)).join(", ")}]`
+            : "";
+        return `&${this.goIdent(expr.structName)}${targs}{${props}}`;
       }
 
       case "StringInterpolationExpr":
@@ -860,6 +1154,22 @@ export class GoTranspiler {
 
       case "CatchExpr":
         return this.transpileCatch(expr);
+
+      case "MatchExpr": {
+        // RFC-050 §3.3: `match` como expressão. Go não tem `switch` como
+        // expressão: declaramos uma variável de resultado antes do `switch`
+        // e atribuímos em cada braço (padrão idiomático em Go).
+        const matchType = this.types.get(expr);
+        if (!matchType) {
+          throw new Error(
+            "TranspileError: cannot resolve the type of a match expression (missing type information)",
+          );
+        }
+        const result = this.nextTmp("m");
+        this.emitLine(`var ${result} ${this.goType(matchType)};`);
+        this.transpileMatchInner(expr, result);
+        return result;
+      }
 
       case "LambdaExpr": {
         // Lambda vira closure literal em Go: func(params) ReturnType { body }
@@ -1125,6 +1435,12 @@ export class GoTranspiler {
           return `${this.transpileExpr(member.object)}.${member.property}(${args})`;
         }
       }
+
+      // Combinadores de Result/Option (RFC-049 §6): nomes livres para os que
+      // introduzem parâmetro de tipo; métodos para os demais.
+      if (objType?.kind === "Enum" && (objType.name === "Result" || objType.name === "Option")) {
+        return this.transpileBuiltinCombinator(member, expr, objType);
+      }
     }
 
       if (expr.caller.kind === "Identifier") {
@@ -1144,6 +1460,80 @@ export class GoTranspiler {
 
       const args = expr.args.map((a) => this.transpileExpr(a)).join(", ");
       return `${this.transpileExpr(expr.caller)}(${args})`;
+  }
+
+  /**
+   * Traduz uma chamada de combinador embutido para o Go. As variantes genéricas
+   * viram funções livres (`Result_map`, `Option_and_then`, ...) porque Go não
+   * aceita parâmetro de tipo em método; as demais continuam métodos da
+   * interface. As closures que o método recebe como `func(any)` são adaptadas,
+   * preservando o tipo concreto que o checker inferiu para o parâmetro.
+   */
+  private transpileBuiltinCombinator(
+    member: Extract<Expr, { kind: "MemberExpr" }>,
+    expr: Extract<Expr, { kind: "CallExpr" }>,
+    objType: Extract<FlexType, { kind: "Enum" }>,
+  ): string {
+    this.usedBuiltins.add("Result");
+    this.usedBuiltins.add("Option");
+    const obj = this.transpileExpr(member.object);
+    const prop = member.property;
+    const payloadType = objType.genericArgs[0] ?? ({ kind: "Any" } as FlexType);
+    const errorType = objType.genericArgs[1] ?? ({ kind: "Any" } as FlexType);
+    const arg = (index: number): string => this.transpileExpr(expr.args[index]!);
+
+    switch (prop) {
+      case "is_some":
+      case "is_none":
+      case "is_ok":
+      case "is_err":
+        return `${obj}.${prop}()`;
+      case "map":
+        return `${objType.name}_map(${obj}, ${arg(0)})`;
+      case "map_err":
+        return `Result_map_err(${obj}, ${arg(0)})`;
+      case "and_then":
+        return `${objType.name}_and_then(${obj}, ${arg(0)})`;
+      case "ok_or":
+        return `Option_ok_or(${obj}, ${arg(0)})`;
+      case "filter":
+        return `${obj}.filter(${this.adaptClosureArg(expr.args[0]!, payloadType, "bool")})`;
+      case "unwrap_or":
+        return this.assertGoType(`${obj}.unwrap_or(${arg(0)})`, payloadType);
+      case "unwrap_or_else": {
+        const adapted =
+          objType.name === "Result"
+            ? this.adaptClosureArg(expr.args[0]!, errorType, "any")
+            : this.adaptClosureWithoutArg(expr.args[0]!, "any");
+        return this.assertGoType(`${obj}.unwrap_or_else(${adapted})`, payloadType);
+      }
+      case "ok":
+        return `${obj}.ok()`;
+      case "expect":
+        return this.assertGoType(`${obj}.expect(${arg(0)})`, payloadType);
+      default:
+        return `${obj}.${prop}(${expr.args.map((a) => this.transpileExpr(a)).join(", ")})`;
+    }
+  }
+
+  /** Adapta uma closure `func(T) R` para o `func(any) R` esperado pelo método. */
+  private adaptClosureArg(argExpr: Expr, payloadType: FlexType, returnGoType: string): string {
+    const fn = this.transpileExpr(argExpr);
+    const goPayload = this.goType(payloadType);
+    const cast = goPayload && goPayload !== "any" ? `.(${goPayload})` : "";
+    return `func(__x any) ${returnGoType} { return (${fn})(__x${cast}) }`;
+  }
+
+  /** Adapta uma closure `func() R` para o `func() R` esperado pelo método. */
+  private adaptClosureWithoutArg(argExpr: Expr, returnGoType: string): string {
+    const fn = this.transpileExpr(argExpr);
+    return `func() ${returnGoType} { return (${fn})() }`;
+  }
+
+  /** O método devolve `any` na interface; recupera o tipo concreto do checker. */
+  private assertGoType(code: string, type: FlexType): string {
+    const goType = this.goType(type);
+    return goType && goType !== "any" ? `${code}.(${goType})` : code;
   }
 
   /**
@@ -1276,9 +1666,18 @@ export class GoTranspiler {
    * @param typeParams nomes que são parâmetros de tipo no contexto atual (T, E):
    *                   viram `any`, já que a definição Go é única por enum.
    */
-  private transpileType(typeNode: TypeNode, typeParams?: Set<string>): string {
+  private transpileType(
+    typeNode: TypeNode,
+    typeParams?: Set<string>,
+    mode: "native" | "erase" = "native",
+  ): string {
     if (typeNode.kind === "NamedTypeNode") {
-      if (typeParams?.has(typeNode.name)) return "any";
+      // RFC-047 §6: struct/func/impl usam generics NATIVOS do Go, então `T` é `T`.
+      // Enums continuam com apagamento (`any`): `Result`/`Option` são declarados
+      // uma vez e servem a todas as instanciações, com asserção na extração —
+      // torná-los genéricos em Go exigiria instanciar em cada uso, mudança que
+      // extrapola esta RFC. Limitação registrada no walkthrough.
+      if (typeParams?.has(typeNode.name)) return mode === "erase" ? "any" : typeNode.name;
       switch (typeNode.name) {
         case "Int":
           return "int";
@@ -1308,6 +1707,13 @@ export class GoTranspiler {
           }
           return typeNode.name; // tipo injetado pela stdlib (Request, Response, ...)
       }
+    }
+    if (typeNode.kind === "DynTypeNode") {
+      const targs =
+        typeNode.typeArguments.length > 0
+          ? `[${typeNode.typeArguments.map((t) => this.transpileType(t, typeParams, mode)).join(", ")}]`
+          : "";
+      return `${this.goIdent(typeNode.traitName)}${targs}`;
     }
     if (typeNode.kind === "ArrayTypeNode") {
       return `[]${this.transpileType(typeNode.elementType, typeParams)}`;
@@ -1339,6 +1745,31 @@ export class GoTranspiler {
     return "any";
   }
 
+  /**
+   * Cláusula de parâmetros de tipo do Go: `[T any]`, `[T Comparable, U any]`
+   * (RFC-047 §6). Emitimos generics NATIVOS em vez de `any` + type assertion,
+   * para não enfraquecer no modo de produção a garantia que o checker deu.
+   */
+  private goTypeParamClause(params?: TypeParameter[]): string {
+    if (!params || params.length === 0) return "";
+    const parts = params.map((p) => {
+      const constraint = p.bounds.length > 0 ? p.bounds.map((b) => this.goIdent(b)).join(" | ") : "any";
+      return `${p.name} ${constraint}`;
+    });
+    return `[${parts.join(", ")}]`;
+  }
+
+  /** Lista de argumentos para referenciar o tipo genérico: `[T, U]`. */
+  private goTypeArgSuffix(params?: TypeParameter[]): string {
+    if (!params || params.length === 0) return "";
+    return `[${params.map((p) => p.name).join(", ")}]`;
+  }
+
+  /** Nomes dos parâmetros de tipo em escopo, para `transpileType`. */
+  private typeParamSet(params?: TypeParameter[]): Set<string> {
+    return new Set((params ?? []).map((p) => p.name));
+  }
+
   /** Converte um tipo já resolvido pelo checker no tipo Go correspondente. */
   private goType(type: FlexType): string {
     switch (type.kind) {
@@ -1360,22 +1791,48 @@ export class GoTranspiler {
         return `map[${this.goType(type.keyType)}]${this.goType(type.valueType)}`;
       case "Map":
         return "map[string]any";
+      case "TypeParam":
+        // Dentro de uma função/tipo genérico, o parâmetro sai com o próprio nome:
+        // o Go tem generics nativos, então `T` é `T` (RFC-047 §6).
+        return type.name;
+      case "Dyn": {
+        // Objeto-trait vira a própria interface Go, que já é referência
+        // (RFC-048 §4) — não há `Box<dyn Trait>` a expor. Trait genérico
+        // precisa ser instanciado: `dyn Repository<Account>` → `Repository[Account]`.
+        const targs =
+          type.genericArgs.length > 0
+            ? `[${type.genericArgs.map((a) => this.goType(a)).join(", ")}]`
+            : "";
+        return `${this.goIdent(type.traitName)}${targs}`;
+      }
       case "Enum":
         this.markBuiltinUse(type.name);
         return this.goIdent(type.name);
-      case "Struct":
+      case "Struct": {
         if (type.name === "Channel") {
           return `chan ${type.genericArgs[0] ? this.goType(type.genericArgs[0]) : "any"}`;
         }
-        if (this.structNames.has(type.name)) return `*${this.goIdent(type.name)}`;
-        if (this.nativeTypes.get(type.name)?.goPointer) return `*${type.name}`;
-        return type.name;
+        let base: string;
+        if (this.structNames.has(type.name)) {
+          base = `*${this.goIdent(type.name)}`;
+        } else if (this.nativeTypes.get(type.name)?.goPointer) {
+          base = `*${type.name}`;
+        } else {
+          base = type.name;
+        }
+        // Structs genéricas instanciadas (ex: Box<Int>) são referenciadas
+        // com os argumentos aplicados: Box[int].
+        if (type.genericArgs.length > 0) {
+          return `${base}[${type.genericArgs.map((a) => this.goType(a)).join(", ")}]`;
+        }
+        return base;
+      }
     }
   }
 
-  private transpileParams(parameters: Parameter[]): string {
+  private transpileParams(parameters: Parameter[], typeParams?: Set<string>): string {
     return this.declaredParams(parameters)
-      .map((p) => `${this.goIdent(p.name)} ${this.transpileType(p.typeAnnotation)}`.trimEnd())
+      .map((p) => `${this.goIdent(p.name)} ${this.transpileType(p.typeAnnotation, typeParams)}`.trimEnd())
       .join(", ");
   }
 
@@ -1385,8 +1842,8 @@ export class GoTranspiler {
   }
 
   /** Tipo de retorno já pronto para concatenar depois da lista de parâmetros. */
-  private suffixType(fn: { returnType?: TypeNode | undefined }): string {
-    const type = fn.returnType ? this.transpileType(fn.returnType) : "";
+  private suffixType(fn: { returnType?: TypeNode | undefined }, typeParams?: Set<string>): string {
+    const type = fn.returnType ? this.transpileType(fn.returnType, typeParams) : "";
     return type === "" ? "" : ` ${type}`;
   }
 
@@ -1517,6 +1974,27 @@ export class GoTranspiler {
     }
   }
 
+  /**
+   * No braço de um `match` com guard, o binder pode ser lido no corpo ou na
+   * condição do guard — nesse caso não emitimos o descarte.
+   */
+  private emitMatchBinderDiscardIfUnused(name: string, arm: MatchArm): void {
+    if (name === "_") return;
+    if (this.funcDepth === 0) return;
+    if (this.isUsedIn(arm.body.body, name)) return;
+    if (arm.guard && this.isUsedInExpr(arm.guard, name)) return;
+    this.emitLine(`_ = ${this.goIdent(name)}`);
+  }
+
+  /** Verifica se `name` aparece em uma expressão (usado por guards de match). */
+  private isUsedInExpr(expr: Expr, name: string): boolean {
+    let used = false;
+    this.walkExpr(expr, (e) => {
+      if (e.kind === "Identifier" && e.symbol === name) used = true;
+    });
+    return used;
+  }
+
   private isUsedIn(stmts: Stmt[], name: string): boolean {
     let used = false;
     const visit = (expr: Expr) => {
@@ -1582,7 +2060,10 @@ export class GoTranspiler {
         break;
       case "MatchStmt":
         this.walkExpr(stmt.value, visit);
-        stmt.arms.forEach((arm) => walkAll(arm.body.body));
+        for (const arm of stmt.arms) {
+          if (arm.guard) this.walkExpr(arm.guard, visit);
+          walkAll(arm.body.body);
+        }
         break;
       case "FunctionDeclaration":
         walkAll(stmt.body.body);
@@ -1648,6 +2129,13 @@ export class GoTranspiler {
         break;
       case "LambdaExpr":
         for (const s of expr.body.body) this.walkStmt(s, visit);
+        break;
+      case "MatchExpr":
+        this.walkExpr(expr.value, visit);
+        for (const arm of expr.arms) {
+          if (arm.guard) this.walkExpr(arm.guard, visit);
+          for (const s of arm.body.body) this.walkStmt(s, visit);
+        }
         break;
       default:
         break;

@@ -11,6 +11,7 @@ import { FlexError, formatDiagnostic } from "../src/diagnostics";
 registry.register(echoModule);
 
 const testsDir = path.join(process.cwd(), "tests");
+const INTERNAL_ERROR_MARKER = "erro interno do compilador";
 
 async function runTests() {
   const files = fs.readdirSync(testsDir);
@@ -45,6 +46,14 @@ async function runTests() {
       } else {
         capturedOutput += e.message + "\n";
       }
+    }
+
+    // RFC-049 §7.5: nenhuma saída da suíte pode conter o diagnóstico de bug
+    // interno do compilador. O golden file jamais deve perpetuar esse texto.
+    if (capturedOutput.includes(INTERNAL_ERROR_MARKER)) {
+      console.log(`\x1b[31m[FAIL]\x1b[0m ${file} — saída contém "${INTERNAL_ERROR_MARKER}"`);
+      failed++;
+      continue;
     }
 
     if (!fs.existsSync(outPath)) {
