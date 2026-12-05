@@ -78,6 +78,18 @@ export interface Span {
   endColumn: number;
 }
 
+/**
+ * Endereço de slot de uma variável lexicalmente resolvida (RFC-051 §4).
+ *
+ * `depth` — quantos ambientes subir a partir do ambiente corrente até o
+ * ambiente que guarda o slot (0 = escopo atual);
+ * `slot` — índice do valor dentro do array de slots daquele ambiente.
+ */
+export interface SlotRef {
+  depth: number;
+  slot: number;
+}
+
 // --- Definição da AST (Discriminated Unions) ---
 
 export type Stmt =
@@ -302,6 +314,8 @@ export interface Parameter {
   typeAnnotation: TypeNode;
   isMut?: boolean;
   span?: Span;
+  /** Endereço (depth, slot) da variável lexical (padrão/resolvido pelo Resolver). */
+  resolvedSlot?: SlotRef;
 }
 
 export interface AttributeNode {
@@ -326,6 +340,8 @@ export interface FunctionDeclaration {
    */
   maySuspend?: boolean;
   span?: Span;
+  /** Quantidade de slots (parâmetros + variáveis locais nomeadas) do escopo da função. */
+  slotCount?: number;
 }
 
 export interface ReturnStmt {
@@ -345,6 +361,8 @@ export interface BlockStmt {
   kind: "BlockStmt";
   body: Stmt[];
   span?: Span;
+  /** Quantidade de slots do escopo criado para este bloco. */
+  slotCount?: number;
 }
 
 export interface IfStmt {
@@ -372,6 +390,8 @@ export interface ForStmt {
   iterable: Expr;
   body: BlockStmt;
   span?: Span;
+  /** Slots dos nomes de laço: [iteratorName, indexName?] (Resolver). */
+  resolvedSlots?: SlotRef[];
 }
 
 export interface VarDeclaration {
@@ -381,6 +401,8 @@ export interface VarDeclaration {
   typeAnnotation?: TypeNode | undefined;
   isMut: boolean;
   span?: Span;
+  /** Endereço (depth, slot) da variável (Resolver). */
+  resolvedSlot?: SlotRef;
 }
 
 export interface ConstDeclaration {
@@ -389,6 +411,8 @@ export interface ConstDeclaration {
   value: Expr;
   typeAnnotation?: TypeNode | undefined;
   span?: Span;
+  /** Endereço (depth, slot) da variável (Resolver). */
+  resolvedSlot?: SlotRef;
 }
 
 export interface PrintStmt {
@@ -422,6 +446,8 @@ export interface Identifier {
   kind: "Identifier";
   symbol: string;
   span?: Span;
+  /** Endereço (depth, slot) da variável resolvida pelo Resolver. */
+  resolvedSlot?: SlotRef;
 }
 
 // --- Enum e Pattern Matching ---
@@ -456,6 +482,8 @@ export interface MatchArm {
   variantName?: string; // Só para padrão "variant"
   binders: string[]; // Variáveis para mapear o payload (ex: v em Ok(v))
   body: BlockStmt;
+  /** Slots dos binders: um SlotRef por binder (Resolver). */
+  resolvedSlots?: SlotRef[];
   /**
    * Guard `if <cond>` (RFC-050 §3.2). É avaliado após o binding do padrão
    * casar e tem os binders disponíveis.
@@ -527,4 +555,6 @@ export interface CatchExpr {
   errorBinder: string;
   body: BlockStmt;
   span?: Span;
+  /** Endereço (depth, slot) do binder do catch (Resolver). */
+  resolvedSlot?: SlotRef;
 }

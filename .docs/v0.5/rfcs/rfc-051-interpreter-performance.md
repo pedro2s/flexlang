@@ -1,6 +1,6 @@
 # RFC-051 — Interpretador: Avaliação Síncrona e Resolução Estática de Escopo
 
-> **Status:** Draft · **Prioridade:** P0 — bloqueante · **Depende de:** nada
+> **Status:** IMPLEMENTADO · **Prioridade:** P0 — bloqueante · **Depende de:** nada
 > **Toca:** `src/interpreter.ts`, `src/checker.ts` (passe de resolução), `src/ast.ts`, `src/modules/*` (marcação de efeito)
 > **Meta:** `fib(27)` de **2,31 s → ≤ 250 ms** (ganho ≥ 10×)
 
