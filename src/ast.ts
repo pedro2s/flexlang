@@ -121,7 +121,8 @@ export type Expr =
   | LambdaExpr
   | MapLiteral
   | RangeExpr
-  | CatchExpr;
+  | CatchExpr
+  | MatchExpr;
 
 export interface RangeExpr {
   kind: "RangeExpr";
@@ -439,15 +440,37 @@ export interface EnumDeclaration {
 }
 
 export interface MatchArm {
-  enumName: string;
-  variantName: string;
+  /**
+   * Discrimina o tipo de padrão (RFC-050 §3.1):
+   * - "variant": padrão `Enum.Variant(binders...)`
+   * - "wildcard": padrão `_`
+   */
+  pattern: "variant" | "wildcard";
+  enumName?: string; // Só para padrão "variant"
+  variantName?: string; // Só para padrão "variant"
   binders: string[]; // Variáveis para mapear o payload (ex: v em Ok(v))
   body: BlockStmt;
+  /**
+   * Guard `if <cond>` (RFC-050 §3.2). É avaliado após o binding do padrão
+   * casar e tem os binders disponíveis.
+   */
+  guard?: Expr;
   span?: Span;
 }
 
 export interface MatchStmt {
   kind: "MatchStmt";
+  value: Expr;
+  arms: MatchArm[];
+  span?: Span;
+}
+
+/**
+ * `match` usado como expressão (RFC-050 §3.3): o valor do match é o valor
+ * de cada braço — a última expressão do bloco de cada braço.
+ */
+export interface MatchExpr {
+  kind: "MatchExpr";
   value: Expr;
   arms: MatchArm[];
   span?: Span;

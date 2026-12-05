@@ -1,0 +1,6 @@
+error[E2035]: match arms must produce the same type: arm 0 produces P but arm 1 produces Q
+ --> tests/75_match_expressao_struct_tipos_divergentes.flex:16:9
+   |
+16 | let v = match e {
+   |         ^^^^^^^^^
+   |

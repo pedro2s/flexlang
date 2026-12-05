@@ -1,0 +1,6 @@
+error[E1001]: SyntaxError: wildcard '_' must be the last match arm — no arm may follow '_'
+ --> tests/64_match_braço_apos_underscore.flex:10:9
+   |
+10 |         S.A { print("a"); }
+   |         ^
+   |

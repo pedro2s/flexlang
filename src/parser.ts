@@ -26,6 +26,7 @@ import {
   type Span,
   type IfStmt,
   type MatchStmt,
+  type MatchExpr,
   type ConstDeclaration,
   type AttributeNode,
 } from "./ast";
@@ -574,61 +575,128 @@ export class Parser {
   }
 
   private parseMatchStmt(): MatchStmt {
+    const { value, arms, span } = this.parseMatchValue();
+    return {
+      kind: "MatchStmt",
+      value,
+      arms,
+      span,
+    };
+  }
+
+  /**
+   * Parseia `match <valor> { braços }` em qualquer posição (statement ou
+   * expressão). O `span` abrange `match` até o `}` final dos braços.
+   */
+  private parseMatchValue(): { value: Expr; arms: MatchArm[]; span: Span } {
     const startToken = this.consume(TokenType.Match);
     const value = this.parseExpression();
 
     this.consume(TokenType.LBrace);
+    const arms = this.parseMatchArms();
+    const endToken = this.consume(TokenType.RBrace);
+    return {
+      value,
+      arms,
+      span: this.spanFrom(startToken, endToken),
+    };
+  }
+
+  /**
+   * Parseia os braços de um `match`: padrões `Enum.Variant(binders...)`,
+   * wildcard `_` (RFC-050 §3.1) e guards `if <cond>` (RFC-050 §3.2).
+   * O wildcard precisa ser o último braço.
+   */
+  private parseMatchArms(): MatchArm[] {
     const arms: MatchArm[] = [];
+    let sawWildcard = false;
 
     while (this.current().type !== TokenType.RBrace && this.current().type !== TokenType.EOF) {
-      const armStart = this.current();
-      const enumName = this.consume(TokenType.Identifier).value;
-      this.consume(TokenType.Dot);
-      const variantName = this.consume(TokenType.Identifier).value;
-
-      const binders: string[] = [];
-      if (this.current().type === TokenType.LParen) {
-        this.consume(TokenType.LParen);
-        while (this.current().type !== TokenType.RParen && this.current().type !== TokenType.EOF) {
-          binders.push(this.consume(TokenType.Identifier).value);
-          if (this.current().type === TokenType.Comma) {
-            this.consume(TokenType.Comma);
-          }
-        }
-        this.consume(TokenType.RParen);
-      }
-
-      // RFC-016: => foi eliminado — braço entra direto no bloco.
-      // Se alguém usar a sintaxe antiga, emitimos diagnóstico amigável.
-      if (this.current().type === TokenType.FatArrow) {
+      if (sawWildcard) {
         throw new FlexError(
-          "E1002",
-          "sintaxe '=>' foi removida dos braços de match na v0.2 — use diretamente o bloco",
+          "E1001",
+          "SyntaxError: wildcard '_' must be the last match arm — no arm may follow '_'",
           this.spanFrom(this.current(), this.current()),
-          "remova o '=>' e mantenha apenas o bloco { ... }",
         );
       }
-      const body = this.parseBlock();
-      arms.push({
-        enumName,
-        variantName,
-        binders,
-        body,
-        span: this.spanFrom(armStart, this.previous()),
-      });
+
+      const armStart = this.current();
+      let arm: MatchArm;
+
+      if (this.current().type === TokenType.Identifier && this.current().value === "_") {
+        // RFC-050 §3.1: `_` é um padrão que casa qualquer variante não
+        // coberta pelos braços anteriores.
+        this.consume(TokenType.Identifier);
+        let guard: Expr | undefined;
+        if (this.current().type === TokenType.If) {
+          this.consume(TokenType.If);
+          guard = this.parseExpression();
+        }
+        const body = this.parseBlock();
+        arm = {
+          pattern: "wildcard",
+          binders: [],
+          body,
+          guard,
+          span: this.spanFrom(armStart, this.previous()),
+        };
+        sawWildcard = true;
+      } else {
+        const enumName = this.consume(TokenType.Identifier).value;
+        this.consume(TokenType.Dot);
+        const variantName = this.consume(TokenType.Identifier).value;
+
+        const binders: string[] = [];
+        if (this.current().type === TokenType.LParen) {
+          this.consume(TokenType.LParen);
+          while (this.current().type !== TokenType.RParen && this.current().type !== TokenType.EOF) {
+            binders.push(this.consume(TokenType.Identifier).value);
+            if (this.current().type === TokenType.Comma) {
+              this.consume(TokenType.Comma);
+            }
+          }
+          this.consume(TokenType.RParen);
+        }
+
+        // RFC-016: => foi eliminado — braço entra direto no bloco.
+        // Se alguém usar a sintaxe antiga, emitimos diagnóstico amigável.
+        if (this.current().type === TokenType.FatArrow) {
+          throw new FlexError(
+            "E1002",
+            "sintaxe '=>' foi removida dos braços de match na v0.2 — use diretamente o bloco",
+            this.spanFrom(this.current(), this.current()),
+            "remova o '=>' e mantenha apenas o bloco { ... }",
+          );
+        }
+
+        // RFC-050 §3.2: guard `if <cond>` após o padrão (binders já foram
+        // extraídos, então estão disponíveis na condição).
+        let guard: Expr | undefined;
+        if (this.current().type === TokenType.If) {
+          this.consume(TokenType.If);
+          guard = this.parseExpression();
+        }
+
+        const body = this.parseBlock();
+        arm = {
+          pattern: "variant",
+          enumName,
+          variantName,
+          binders,
+          body,
+          guard,
+          span: this.spanFrom(armStart, this.previous()),
+        };
+      }
+
+      arms.push(arm);
 
       if (this.current().type === TokenType.Comma) {
         this.consume(TokenType.Comma);
       }
     }
 
-    const endToken = this.consume(TokenType.RBrace);
-    return {
-      kind: "MatchStmt",
-      value,
-      arms,
-      span: this.spanFrom(startToken, endToken),
-    };
+    return arms;
   }
 
   private parseScopeStmt(): ScopeStmt {
@@ -1338,6 +1406,10 @@ export class Parser {
       return expr;
     } else if (token.type === TokenType.Pipe || token.type === TokenType.Or) {
       return this.parseLambdaExpr();
+    } else if (token.type === TokenType.Match) {
+      // RFC-050 §3.3: `match` em posição de expressão (em `let`, argumento,
+      // `return`, etc.) vira um MatchExpr.
+      return this.parseMatchExpr();
     } else {
       throw new FlexError(
         "E1001",
@@ -1345,6 +1417,20 @@ export class Parser {
         this.spanFrom(token, token),
       );
     }
+  }
+
+  /**
+   * Parsea um `match` no contexto de expressão, produzindo um `MatchExpr`
+   * (o valor do match é o valor de cada braço).
+   */
+  private parseMatchExpr(): MatchExpr {
+    const { value, arms, span } = this.parseMatchValue();
+    return {
+      kind: "MatchExpr",
+      value,
+      arms,
+      span,
+    };
   }
 
   /**

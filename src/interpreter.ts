@@ -1,4 +1,4 @@
-import type { Stmt, Expr, FunctionDeclaration } from "./ast";
+import type { Stmt, Expr, FunctionDeclaration, MatchExpr, MatchArm } from "./ast";
 import {
   builtinEnums,
   isBuiltinType,
@@ -373,17 +373,38 @@ export class Interpreter {
       case "MatchStmt":
         const matchValue = await this.evaluateExpr(stmt.value, env);
         if (typeof matchValue === "object" && matchValue !== null && matchValue.kind === "EnumVariant") {
+            // Os braços são testados na ordem de escrita; um guard (RFC-050
+            // §3.2) é avaliado depois do binding e, se falhar, o próximo
+            // braço é testado. O wildcard `_` (RFC-050 §3.1) chega aqui
+            // quando nenhum braço anterior casou.
+            let matched = false;
             for (const arm of stmt.arms) {
-                if (arm.enumName === matchValue.enumName && arm.variantName === matchValue.variantName) {
-                    const armEnv = new Environment(env);
+                if (arm.pattern === "variant" &&
+                    (arm.enumName !== matchValue.enumName || arm.variantName !== matchValue.variantName)) {
+                    continue;
+                }
+                const armEnv = new Environment(env);
+                if (arm.pattern === "variant") {
                     for (let i = 0; i < arm.binders.length; i++) {
                         armEnv.define(arm.binders[i], matchValue.payload[i]);
                     }
-                    await this.evaluateStmt(arm.body, armEnv);
-                    return;
                 }
+                // Guard: avaliado depois do binding (os binders já estão
+                // disponíveis na condição).
+                if (arm.guard) {
+                    const guardValue = await this.evaluateExpr(arm.guard, armEnv);
+                    if (!guardValue) {
+                        continue;
+                    }
+                }
+                await this.evaluateStmt(arm.body, armEnv);
+                matched = true;
+                break;
             }
-            throw new Error(`RuntimeError: No match arm found for ${matchValue.enumName}.${matchValue.variantName}`);
+            if (!matched) {
+                throw new Error(`RuntimeError: No match arm found for ${matchValue.enumName}.${matchValue.variantName}`);
+            }
+            return;
         }
         throw new Error("RuntimeError: Cannot match on non-enum value");
         
@@ -1154,9 +1175,66 @@ export class Interpreter {
         for (let i = rStart; i < rEnd; i++) arr.push(i);
         return arr;
       }
+      case "MatchExpr": {
+        // RFC-050 §3.3: `match` como expressão. O valor do match é o valor
+        // do braço vencedor (a última expressão do bloco do braço).
+        return await this.evaluateMatchExpr(expr, env);
+      }
       default:
         throw new Error(`Expression not implemented in the interpreter`);
     }
+  }
+
+  /**
+   * Avalia um `MatchExpr`: os braços são testados na ordem de escrita e o
+   * valor do match é o valor do braço vencedor (a última expressão do bloco).
+   */
+  private async evaluateMatchExpr(expr: MatchExpr, env: Environment): Promise<any> {
+    const matchValue = await this.evaluateExpr(expr.value, env);
+    if (typeof matchValue !== "object" || matchValue === null || matchValue.kind !== "EnumVariant") {
+      throw new Error("RuntimeError: Cannot match on non-enum value");
+    }
+    for (const arm of expr.arms) {
+      if (arm.pattern === "variant") {
+        if (arm.enumName !== matchValue.enumName || arm.variantName !== matchValue.variantName) {
+          continue;
+        }
+      }
+      // O padrão casou (o wildcard `_` casa o que nenhum braço anterior pegou).
+      const armEnv = new Environment(env);
+      if (arm.pattern === "variant") {
+        for (let i = 0; i < arm.binders.length; i++) {
+          armEnv.define(arm.binders[i], matchValue.payload[i]);
+        }
+      }
+      // Guard: avaliado depois do binding (os binders já estão disponíveis).
+      if (arm.guard) {
+        const guardValue = await this.evaluateExpr(arm.guard, armEnv);
+        if (!guardValue) {
+          continue;
+        }
+      }
+      return await this.evaluateArmBodyValue(arm, armEnv);
+    }
+    throw new Error(`RuntimeError: No match arm found for ${matchValue.enumName}.${matchValue.variantName}`);
+  }
+
+  /**
+   * Avalia o corpo de um braço de um `match` usado como expressão. O valor
+   * do braço é a última expressão do bloco.
+   */
+  private async evaluateArmBodyValue(arm: MatchArm, env: Environment): Promise<any> {
+    const stmts = arm.body.body;
+    let value: any = undefined;
+    for (let i = 0; i < stmts.length; i++) {
+      const stmt = stmts[i]!;
+      if (i === stmts.length - 1 && stmt.kind === "ExpressionStatement") {
+        value = await this.evaluateExpr(stmt.expression, env);
+      } else {
+        await this.evaluateStmt(stmt, env);
+      }
+    }
+    return value;
   }
 
   private formatOutput(val: any): string {

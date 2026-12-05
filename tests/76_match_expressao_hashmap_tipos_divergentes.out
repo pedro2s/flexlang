@@ -1,0 +1,6 @@
+error[E2035]: match arms must produce the same type: arm 0 produces HashMap<String, Int> but arm 1 produces HashMap<String, String>
+ --> tests/76_match_expressao_hashmap_tipos_divergentes.flex:11:9
+   |
+11 | let v = match e {
+   |         ^^^^^^^^^
+   |
