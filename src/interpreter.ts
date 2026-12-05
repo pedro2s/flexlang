@@ -14,42 +14,9 @@ import { type ModuleGraph, isLocalModule } from "./loader";
 import { TypeChecker, type TypeMap } from "./checker";
 import { FlexError } from "./diagnostics";
 import type { EnumVariantValue } from "./stdlib";
+import { Environment } from "./environment";
+import { resolveScope } from "./resolver";
 
-class Environment {
-  private variables: Map<string, any> = new Map();
-
-  constructor(public parent?: Environment) {}
-
-  public define(name: string, value: any): void {
-    this.variables.set(name, value);
-  }
-
-  public get(name: string): any {
-    if (this.variables.has(name)) {
-      return this.variables.get(name);
-    } else if (this.parent) {
-      return this.parent.get(name);
-    } else {
-      throw new Error(`ReferenceError: Identifier '${name}' is not defined`);
-    }
-  }
-
-  public has(name: string): boolean {
-    if (this.variables.has(name)) return true;
-    if (this.parent) return this.parent.has(name);
-    return false;
-  }
-
-  public assign(name: string, value: any): void {
-    if (this.variables.has(name)) {
-      this.variables.set(name, value);
-    } else if (this.parent) {
-      this.parent.assign(name, value);
-    } else {
-      throw new Error(`ReferenceError: Cannot assign to undefined variable '${name}'`);
-    }
-  }
-}
 
 class ReturnException {
   constructor(public value: any) {}
@@ -115,6 +82,11 @@ export class Interpreter {
   }
 
   public async run(program: Stmt[] | ModuleGraph, types?: TypeMap) {
+    // Passe de Resolução Estática de Escopo (RFC-051 §4): roda entre a
+    // checagem e a execução, anotando cada Identifier com (depth, slot)
+    // e cada bloco/função com `slotCount`.
+    resolveScope(program);
+
     if (types) {
       this.types = types;
     } else if (this.types.size === 0) {
@@ -158,6 +130,10 @@ export class Interpreter {
     const functionEnv = new Environment(fn.closure);
     fn.declaration.parameters.forEach((param, index) => {
       functionEnv.define(param.name, args[index]);
+      // Sincroniza o slot do endereço (depth, slot) produzido pelo Resolver.
+      if (param.resolvedSlot) {
+        functionEnv.setAt(param.resolvedSlot.depth, param.resolvedSlot.slot, args[index]);
+      }
     });
 
     try {
@@ -389,6 +365,13 @@ export class Interpreter {
                         armEnv.define(arm.binders[i], matchValue.payload[i]);
                     }
                 }
+                // Sincroniza os slots dos binders (endereços do Resolver).
+                if (arm.resolvedSlots) {
+                    for (let i = 0; i < arm.resolvedSlots.length; i++) {
+                        const ref = arm.resolvedSlots[i]!;
+                        armEnv.setAt(ref.depth, ref.slot, matchValue.payload[i]);
+                    }
+                }
                 // Guard: avaliado depois do binding (os binders já estão
                 // disponíveis na condição).
                 if (arm.guard) {
@@ -461,6 +444,10 @@ export class Interpreter {
       case "VarDeclaration":
         const value = await this.evaluateExpr(stmt.value, env);
         env.define(stmt.name, value);
+        // Sincroniza o slot do endereço (depth, slot) produzido pelo Resolver.
+        if (stmt.resolvedSlot) {
+          env.setAt(stmt.resolvedSlot.depth, stmt.resolvedSlot.slot, value);
+        }
         break;
       case "PrintStmt":
         const output = await this.evaluateExpr(stmt.value, env);
@@ -497,6 +484,14 @@ export class Interpreter {
             if (stmt.indexName) {
               loopEnv.define(stmt.indexName, idx);
             }
+            // Sincroniza os slots dos nomes de laço (endereços do Resolver).
+            if (stmt.resolvedSlots) {
+              for (let s = 0; s < stmt.resolvedSlots.length; s++) {
+                const ref = stmt.resolvedSlots[s]!;
+                const val = s === 0 ? i : idx;
+                loopEnv.setAt(ref.depth, ref.slot, val);
+              }
+            }
             try {
               await this.evaluateStmt(stmt.body, loopEnv);
             } catch (e) {
@@ -514,6 +509,14 @@ export class Interpreter {
               if (stmt.indexName) {
                 loopEnv.define(stmt.indexName, i);
               }
+              // Sincroniza os slots dos nomes de laço (endereços do Resolver).
+              if (stmt.resolvedSlots) {
+                for (let s = 0; s < stmt.resolvedSlots.length; s++) {
+                  const ref = stmt.resolvedSlots[s]!;
+                  const val = s === 0 ? collection[i] : i;
+                  loopEnv.setAt(ref.depth, ref.slot, val);
+                }
+              }
               try {
                 await this.evaluateStmt(stmt.body, loopEnv);
               } catch (e) {
@@ -528,6 +531,14 @@ export class Interpreter {
               loopEnv.define(stmt.iteratorName, key);
               if (stmt.indexName) {
                 loopEnv.define(stmt.indexName, value);
+              }
+              // Sincroniza os slots dos nomes de laço (endereços do Resolver).
+              if (stmt.resolvedSlots) {
+                for (let s = 0; s < stmt.resolvedSlots.length; s++) {
+                  const ref = stmt.resolvedSlots[s]!;
+                  const val = s === 0 ? key : value;
+                  loopEnv.setAt(ref.depth, ref.slot, val);
+                }
               }
               try {
                 await this.evaluateStmt(stmt.body, loopEnv);
@@ -565,6 +576,11 @@ export class Interpreter {
       case "AssignmentExpr":
         const assignValue = await this.evaluateExpr(expr.value, env);
         if (expr.assignee.kind === "Identifier") {
+          // Se o alvo foi anotado com (depth, slot), escreve pelo
+          // endereço de slot; o caminho por nome continua em sincronia.
+          if (expr.assignee.resolvedSlot) {
+            env.setAt(expr.assignee.resolvedSlot.depth, expr.assignee.resolvedSlot.slot, assignValue);
+          }
           env.assign(expr.assignee.symbol, assignValue);
           return assignValue;
         } else if (expr.assignee.kind === "MemberExpr") {
@@ -941,11 +957,20 @@ export class Interpreter {
                   argOffset = 1;
               }
 
+              // Bindings do frame do método, na ordem dos slots: "self"
+              // (slot 0) e os demais parâmetros.
+              const frameSlotValues: any[] = [objectInstanceCall];
               methodFunc.declaration.parameters.forEach((param: any, index: number) => {
                 if (param.name !== "self") {
-                    methodEnv.define(param.name, args[index - argOffset]);
+                    const val = args[index - argOffset];
+                    methodEnv.define(param.name, val);
+                    frameSlotValues.push(val);
                 }
               });
+              // Sincroniza os slots do frame do método (endereços do Resolver).
+              for (let i = 0; i < frameSlotValues.length; i++) {
+                methodEnv.setAt(0, i, frameSlotValues[i]);
+              }
 
               try {
                 for (const blockStmt of methodFunc.declaration.body.body) {
@@ -1062,6 +1087,10 @@ export class Interpreter {
           }
           const catchEnv = new Environment(env);
           catchEnv.define(expr.errorBinder, tryValue.payload.length > 0 ? tryValue.payload[0] : null);
+          // Sincroniza o slot do binder do catch (endereço do Resolver).
+          if (expr.resolvedSlot) {
+            catchEnv.setAt(expr.resolvedSlot.depth, expr.resolvedSlot.slot, tryValue.payload.length > 0 ? tryValue.payload[0] : null);
+          }
           let lastResult: unknown = undefined;
           for (const s of expr.body.body) {
             if (s.kind === "ExpressionStatement") {
@@ -1075,7 +1104,15 @@ export class Interpreter {
         throw new Error("RuntimeError: catch operator can only be applied to Result");
       }
 
-      case "Identifier":
+      case "Identifier": {
+        // Se o Resolver anotou (depth, slot), lê pelo endereço de slot;
+        // caso contrário, cai no caminho por nome (fallback).
+        if (expr.resolvedSlot) {
+          const slotValue = env.getAt(expr.resolvedSlot.depth, expr.resolvedSlot.slot);
+          if (slotValue !== undefined) {
+            return slotValue;
+          }
+        }
         const value = env.get(expr.symbol);
         if (value === undefined) {
           throw new Error(
@@ -1083,6 +1120,7 @@ export class Interpreter {
           );
         }
         return value;
+      }
       case "LogicalExpr":
         const leftVal = await this.evaluateExpr(expr.left, env);
         if (expr.operator === "&&") {
@@ -1205,6 +1243,13 @@ export class Interpreter {
       if (arm.pattern === "variant") {
         for (let i = 0; i < arm.binders.length; i++) {
           armEnv.define(arm.binders[i], matchValue.payload[i]);
+        }
+      }
+      // Sincroniza os slots dos binders (endereços do Resolver).
+      if (arm.resolvedSlots) {
+        for (let i = 0; i < arm.resolvedSlots.length; i++) {
+          const ref = arm.resolvedSlots[i]!;
+          armEnv.setAt(ref.depth, ref.slot, matchValue.payload[i]);
         }
       }
       // Guard: avaliado depois do binding (os binders já estão disponíveis).
